@@ -1,12 +1,12 @@
 /**
- * Vua Đầu Bếp Việt Nam — AAA 3D Tabletop, Tactile VFX & Procedural Audio Module
+ * Vua Đầu Bếp Việt Nam — 2.5D Isometric Living Market Stage, Tactile VFX & Procedural Audio Module
  * Exposes `window.VdbAAA` with 3 self-contained offline subsystems:
  *   1. `VdbAAA.enhanceScene(ctx)` / `upgradeChefStandee(...)` / `setPeekMode(enabled)`
  *   2. `VdbAAA.vfx`   — Tactile 2D/DOM boardgame juice & Vietnamese festival confetti
  *   3. `VdbAAA.audio` — Multi-layered Web Audio synthesis, pentatonic lo-fi loop & haptics
  *
  * Strictly self-contained offline (zero remote URLs), respects `prefers-reduced-motion`,
- * mobile WebGL friendly (max 1.5x DPR, demand-driven rendering via `requestRender`).
+ * zero Three.js / WebGL overhead — pure GPU-composited 2.5D HTML/CSS + SVG stage.
  */
 (function (global) {
   'use strict';
@@ -99,8 +99,13 @@
     musicPendingStart: false,
     lastTickSec: -1,
     lastTickAt: 0,
+    lastBellAt: 0,
+    lastVibrateAt: 0,
+    activeVoices: 0,
+    userGestureSeen: false,
     gestureBound: false,
   };
+  const MAX_AUDIO_VOICES = 18;
 
   function ensureAudioContext() {
     if (!HAS_DOM) return null;
@@ -130,6 +135,15 @@
         master.connect(compressor);
         compressor.connect(ctx.destination);
 
+        // Recover iOS Safari WebKit 'interrupted' / 'suspended' audio contexts cleanly
+        if (typeof ctx.addEventListener === 'function') {
+          ctx.addEventListener('statechange', () => {
+            if (ctx.state !== 'running' && audioState.userGestureSeen && document.visibilityState === 'visible') {
+              try { ctx.resume().catch(() => {}); } catch (_) {}
+            }
+          });
+        }
+
         audioState.ctx = ctx;
         audioState.masterGain = master;
         audioState.sfxGain = sfx;
@@ -138,7 +152,8 @@
         return null;
       }
     }
-    if (audioState.ctx && audioState.ctx.state === 'suspended') {
+    // Check !== 'running' (handles both 'suspended' and iOS Safari 'interrupted'!)
+    if (audioState.ctx && audioState.ctx.state !== 'running') {
       try { audioState.ctx.resume().catch(() => {}); } catch (_) {}
     }
     return audioState.ctx;
@@ -163,10 +178,12 @@
   }
 
   function scheduleTone(ctx, dest, opts) {
+    if (audioState.activeVoices >= MAX_AUDIO_VOICES) return;
     const now = ctx.currentTime + (opts.delay || 0);
     const dur = Math.max(0.015, opts.dur || 0.15);
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
+    let filter = null;
     let tail = osc;
 
     osc.type = opts.type || 'sine';
@@ -179,7 +196,7 @@
     }
 
     if (opts.filterFreq) {
-      const filter = ctx.createBiquadFilter();
+      filter = ctx.createBiquadFilter();
       filter.type = opts.filterType || 'lowpass';
       filter.frequency.setValueAtTime(opts.filterFreq, now);
       if (opts.filterQ) filter.Q.value = opts.filterQ;
@@ -195,11 +212,19 @@
 
     tail.connect(gain);
     gain.connect(dest);
+    audioState.activeVoices++;
+    osc.onended = () => {
+      audioState.activeVoices = Math.max(0, audioState.activeVoices - 1);
+      try { osc.disconnect(); } catch (_) {}
+      if (filter) { try { filter.disconnect(); } catch (_) {} }
+      try { gain.disconnect(); } catch (_) {}
+    };
     osc.start(now);
     osc.stop(now + dur + 0.02);
   }
 
   function scheduleNoise(ctx, dest, opts) {
+    if (audioState.activeVoices >= MAX_AUDIO_VOICES) return;
     const now = ctx.currentTime + (opts.delay || 0);
     const dur = Math.max(0.015, opts.dur || 0.12);
     const src = ctx.createBufferSource();
@@ -223,19 +248,36 @@
     src.connect(filter);
     filter.connect(gain);
     gain.connect(dest);
+    audioState.activeVoices++;
+    src.onended = () => {
+      audioState.activeVoices = Math.max(0, audioState.activeVoices - 1);
+      try { src.disconnect(); } catch (_) {}
+      try { filter.disconnect(); } catch (_) {}
+      try { gain.disconnect(); } catch (_) {}
+    };
     src.start(now, Math.random() * 0.25, dur + 0.02);
   }
 
   function vibrate(pattern) {
     try {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-        navigator.vibrate(pattern);
-      }
+      if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+      // Avoid Chrome intervention console errors before any user tap (e.g. ?botmode)
+      const activated = navigator.userActivation ? navigator.userActivation.hasBeenActive : audioState.userGestureSeen;
+      if (!activated) return;
+      const now = performance.now();
+      if (now - audioState.lastVibrateAt < 90) return;
+      audioState.lastVibrateAt = now;
+      navigator.vibrate(pattern);
     } catch (_) { /* ignore blocked haptics */ }
   }
 
   function playSfx(type, opts) {
     if (audioState.muted) return;
+    if (type === 'bell') {
+      const now = performance.now();
+      if (now - audioState.lastBellAt < 140) return; // Prevents double-bell phase cancellation!
+      audioState.lastBellAt = now;
+    }
     const ctx = ensureAudioContext();
     if (!ctx || !audioState.sfxGain) return;
     const out = audioState.sfxGain;
@@ -550,18 +592,23 @@
   function unlockAudioOnFirstGesture() {
     if (!HAS_DOM || audioState.gestureBound) return;
     audioState.gestureBound = true;
-    const onFirstGesture = () => {
+    const events = ['pointerdown', 'touchend', 'click', 'keydown'];
+    const onGesture = () => {
+      audioState.userGestureSeen = true;
+      const ctx = ensureAudioContext();
       if (audioState.musicOn && !audioState.muted) {
-        ensureAudioContext();
         startMusicLoop();
-      } else if (audioState.ctx && audioState.ctx.state === 'suspended') {
+      }
+      if (ctx && ctx.state === 'running') {
+        events.forEach(ev => window.removeEventListener(ev, onGesture, true));
+      }
+    };
+    events.forEach(ev => window.addEventListener(ev, onGesture, true));
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && audioState.ctx && audioState.ctx.state !== 'running' && audioState.userGestureSeen) {
         try { audioState.ctx.resume().catch(() => {}); } catch (_) {}
       }
-      window.removeEventListener('pointerdown', onFirstGesture, true);
-      window.removeEventListener('keydown', onFirstGesture, true);
-    };
-    window.addEventListener('pointerdown', onFirstGesture, true);
-    window.addEventListener('keydown', onFirstGesture, true);
+    });
   }
   unlockAudioOnFirstGesture();
 
@@ -796,9 +843,9 @@
           animation: vdbTargetPop 340ms cubic-bezier(0.22, 1, 0.36, 1);
         }
         @keyframes vdbTargetPop {
-          0%   { transform: scale(1); }
-          45%  { transform: scale(1.24); filter: brightness(1.35); }
-          100% { transform: scale(1); }
+          0%   { transform: scale(1); opacity: 1; }
+          45%  { transform: scale(1.18); opacity: 0.96; }
+          100% { transform: scale(1); opacity: 1; }
         }
         .vdb-vfx-bell-ring {
           position: absolute;
@@ -825,9 +872,15 @@
           .vdb-vfx-shake,
           .vdb-vfx-gavel-icon,
           .vdb-vfx-gavel-ring,
+          .vdb-vfx-gavel-label,
           .vdb-vfx-bell-ring,
           .vdb-vfx-steam,
-          .vdb-vfx-trash-puff {
+          .vdb-vfx-trash-puff,
+          .vdb-vfx-coin,
+          .vdb-vfx-milestone,
+          .vdb-vfx-emote,
+          .vdb-vfx-target-pop,
+          .vdb-vfx-star {
             animation-duration: 1ms !important;
           }
         }
@@ -855,11 +908,11 @@
       return { x: clamp(originEl.x, 20, vw - 20), y: clamp(originEl.y, 20, vh - 20) };
     }
     if (typeof originEl === 'string' && HAS_DOM) {
-      el = document.querySelector(originEl);
+      try { el = document.querySelector(originEl); } catch (_) { el = null; }
     } else if (originEl && typeof originEl.getBoundingClientRect === 'function') {
       el = originEl;
     } else if (fallbackSelector && HAS_DOM) {
-      el = document.querySelector(fallbackSelector);
+      try { el = document.querySelector(fallbackSelector); } catch (_) { el = null; }
     }
     if (el) {
       const r = el.getBoundingClientRect();
@@ -1058,22 +1111,38 @@
     setTimeout(() => icon.remove(), 900);
   }
 
-  function launchConfettiCanvas(durationMs, count) {
-    const layer = ensureVfxLayer();
+  function stopConfetti() {
+    if (sceneState.activeConfettiRaf) {
+      cancelAnimationFrame(sceneState.activeConfettiRaf);
+      sceneState.activeConfettiRaf = 0;
+    }
+    if (sceneState.activeConfettiCanvas && sceneState.activeConfettiCanvas.isConnected) {
+      sceneState.activeConfettiCanvas.remove();
+    }
+    sceneState.activeConfettiCanvas = null;
+  }
+
+  function launchConfettiCanvas(durationMs, count, mountBehindVictory = false) {
+    const victoryEl = mountBehindVictory && HAS_DOM ? document.getElementById('modal-victory') : null;
+    const layer = (victoryEl && !victoryEl.classList.contains('hidden')) ? victoryEl : ensureVfxLayer();
     if (!layer) return;
 
     if (prefersReducedMotion()) {
       const glow = document.createElement('div');
-      glow.style.cssText = 'position:absolute;inset:0;background:radial-gradient(circle at 50% 35%, rgba(251,191,36,0.25), rgba(220,38,38,0.08) 55%, transparent 78%);transition:opacity 0.6s ease;opacity:1;';
-      layer.appendChild(glow);
+      glow.style.cssText = 'position:absolute;inset:0;z-index:0;pointer-events:none;background:radial-gradient(circle at 50% 35%, rgba(251,191,36,0.25), rgba(220,38,38,0.08) 55%, transparent 78%);transition:opacity 0.6s ease;opacity:1;';
+      layer.prepend(glow);
       setTimeout(() => { glow.style.opacity = '0'; }, 600);
       setTimeout(() => glow.remove(), 1250);
       return;
     }
 
+    // Enforce singleton confetti canvas (cancels any active burst to prevent 18MB canvas stacking!)
+    stopConfetti();
     const canvas = document.createElement('canvas');
-    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';
-    layer.appendChild(canvas);
+    canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;';
+    if (layer === victoryEl) layer.prepend(canvas);
+    else layer.appendChild(canvas);
+    sceneState.activeConfettiCanvas = canvas;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const w = Math.max(1, window.innerWidth);
@@ -1122,6 +1191,10 @@
       const elapsed = now - tStart;
       if (elapsed >= durationMs || !canvas.isConnected) {
         if (rafId) cancelAnimationFrame(rafId);
+        if (sceneState.activeConfettiCanvas === canvas) {
+          sceneState.activeConfettiCanvas = null;
+          sceneState.activeConfettiRaf = 0;
+        }
         canvas.remove();
         return;
       }
@@ -1159,8 +1232,10 @@
         ctx.restore();
       }
       rafId = requestAnimationFrame(frame);
+      sceneState.activeConfettiRaf = rafId;
     }
     rafId = requestAnimationFrame(frame);
+    sceneState.activeConfettiRaf = rafId;
   }
 
   function milestoneBurst(milestoneStars) {
@@ -1178,8 +1253,8 @@
   }
 
   function victoryConfetti() {
-    // Auto-cleans cleanly after 2.8s
-    launchConfettiCanvas(2800, 130);
+    // Mounts behind #modal-victory card so victory text & stats remain 100% crisp & readable
+    launchConfettiCanvas(2800, 130, true);
   }
 
   function floatingEmote(chefName, avatar, emoji) {
@@ -1254,5169 +1329,2953 @@
     trashBurst,
     milestoneBurst,
     victoryConfetti,
+    stopConfetti,
     floatingEmote,
     eventFlash,
     bellRipple,
   };
 
   // ==========================================
-  // 3. 3D VIETNAMESE TABLETOP ARCHITECTURE & INTERACTIVITY
+  // 3. 2.5D ISOMETRIC LIVING VIETNAMESE MARKET STAGE ENGINE (ZERO THREE.JS / ZERO CARDS)
   // ==========================================
   const sceneState = {
     enhanced: false,
     ctx: null,
     interactiveCtx: null,
-    rootGroup: null,
-    envRT: null,
-    lightingUpgraded: false,
-    tableUpgraded: false,
-    boardUpgraded: false,
-    propsUpgraded: false,
-    lanternGlowTex: null,
-    clockPointLight: null,
-    playerDial: null,
-    serviceBellGroup: null,
-    bellPlunger: null,
-    bellDomeMat: null,
-    bellAnimSeq: 0,
-    rivalTablePropsGroup: null,
-    rivalPropsSig: '',
-    rivalPropsTextures: [],
-    lastRivalsList: [],
-    steamPoints: null,
-    steamBasePos: null,
-    steamPhase: null,
-    steamTimer: null,
     peekMode: false,
-    savedCameraPos: null,
-    savedControlsTarget: null,
-    savedControlsState: null,
-    peekTweenId: 0,
-    hoverFrame: null,
-    hoveredObj: null,
-    hoveredRestY: null,
-    hoveredEmissiveSaved: null,
-    hoveredMarketKey: null,
-    hoverLastCheck: 0,
-    activeTiltedMarket: null,
-    marketZones: {},
-    marketHitMeshes: [],
-    badgesLayer: null,
-    badgeNodes: {},
-    cardPillNodes: [],
-    shelfPillNode: null,
-    activeHeaderNode: null,
-    closedBannerNode: null,
-    islandPillNodes: {},
-    tooltipEl: null,
-    tooltipTitleEl: null,
-    tooltipSubEl: null,
-    tooltipHintEl: null,
-    stageStylesInjected: false,
-    overlayRafPending: false,
-    interactionBound: false,
-    pointerDownX: 0,
-    pointerDownY: 0,
-    pointerDownOnCanvas: false,
-    portraitCache: new Map(), // chefId -> Promise<HTMLImageElement|null>
+    stageRoot: null,
+    townSceneEl: null,
+    townBgEl: null,
+    townPinsEl: null,
+    townSvgEl: null,
+    charLayerEl: null,
+    dustLayerEl: null,
+    stallSceneEl: null,
+    stallBgEl: null,
+    stallStageEl: null,
+    stallActorsEl: null,
+    kitchenSceneEl: null,
+    kitchenStageEl: null,
+    kitchenActorsEl: null,
+    joystickEl: null,
+    joystickKnobEl: null,
+    joyActive: false,
+    joyPointerId: null,
+    joyOriginX: 0,
+    joyOriginY: 0,
+    joyVx: 0,
+    joyVy: 0,
+    compassEl: null,
+    activeConfettiCanvas: null,
+    activeConfettiRaf: 0,
+    phase2GlanceMap: false,
+    lastPhase: 0,
+    lastShopKey: null,
+    portraitPanX: 0,
+    portraitPanTargetX: 0,
+    portraitPanAutoInit: false,
+    dragActive: false,
+    dragStartX: 0,
+    dragStartPan: 0,
+    dragMoved: false,
+    preloaded: false,
+    lastRenderSig: '',
+    actors: new Map(),
+    actorRaf: 0,
+    lastFrameTs: 0,
+    keysDown: new Set(),
+    kbBound: false,
+    lastAutoSelectKey: null,
+    gpsCacheSig: '',
+    // Phase 1 Pre-Launch 3-2-1-GO! Countdown state
+    goOverlayEl: null,
+    goCountdownActive: false,
+    goCountdownTimers: [],
+    onlineLastGoDay: 0,
+    // Phase 2 Overcooked Stall Floor actors & rival telegraphs
+    stallPlayer: null,
+    stallRivals: new Map(),
+    stallTelegraphs: new Map(), // slotIdx -> { chefId, slotIdx, elapsedMs, durationMs, onComplete }
+    stallProxKey: null,
+    // Phase 3 Overcooked Playable Kitchen Arena state
+    kitchenPlayer: null,
+    kitchenWoks: [],
+    kitchenDayKey: '',
+    kitchenProxKey: null,
+    kitchenPassFlash: 0,
   };
 
-  function makeTex(THREE, drawFn, w, h, isLinearData) {
-    const c = document.createElement('canvas');
-    c.width = w || 256;
-    c.height = h || 256;
-    const ctx = c.getContext('2d');
-    if (ctx) drawFn(ctx, c.width, c.height);
-    const tex = new THREE.CanvasTexture(c);
-    tex.anisotropy = 4;
-    if (!isLinearData && THREE && THREE.sRGBEncoding !== undefined) {
-      tex.encoding = THREE.sRGBEncoding;
+  const SCENE_ASSETS = {
+    town: './images/scenes/town_map.webp',
+    kitchen: './images/scenes/kitchen_hearth.webp',
+    stalls: {
+      fruit: './images/scenes/stall_fruit.webp',
+      vegetable: './images/scenes/stall_vegetable.webp',
+      carbs: './images/scenes/stall_carbs.webp',
+      chop: './images/scenes/stall_chop.webp',
+      dairy: './images/scenes/stall_dairy.webp',
+      mystery: './images/scenes/stall_mystery.webp',
+      island: './images/scenes/stall_island.webp',
+    },
+  };
+
+  const TOWN_IMG_W = 1280;
+  const TOWN_IMG_H = 720;
+
+  // Exact building & street anchors mapped pixel-for-pixel onto images/scenes/town_map.webp
+  const SHOP_MAP_META = {
+    fruit:     { poi: [33, 18], hit: [33, 25], char: [35, 42], accent: '#38bdf8', bannerBg: 'rgba(7, 89, 133, 0.94)',  icon: '🍉', short: 'Sạp Hoa Quả',   title: 'SẠP HOA QUẢ MIỀN TÂY' },
+    vegetable: { poi: [14, 43], hit: [15, 53], char: [19, 55], accent: '#34d399', bannerBg: 'rgba(20, 83, 45, 0.94)',  icon: '🥗', short: 'Rau Đà Lạt',    title: 'SẠP RAU CỦ ĐÀ LẠT' },
+    chop:      { poi: [28, 68], hit: [27, 73], char: [40, 70], accent: '#f87171', bannerBg: 'rgba(127, 29, 29, 0.94)', icon: '🥩', short: 'Sạp Thịt Tươi', title: 'SẠP THỊT TƯƠI' },
+    island:    { poi: [50, 24], hit: [50, 48], char: [49, 64], accent: '#2dd4bf', bannerBg: 'rgba(17, 94, 89, 0.94)',  icon: '🏛️', short: 'Chợ Bến Thành', title: 'SẢNH CHỢ BẾN THÀNH' },
+    carbs:     { poi: [72, 19], hit: [72, 29], char: [64, 42], accent: '#fbbf24', bannerBg: 'rgba(146, 64, 14, 0.94)', icon: '🌾', short: 'Gạo & Bánh Phở',title: 'TIỆM GẠO & BÁNH PHỞ' },
+    dairy:     { poi: [87, 35], hit: [87, 46], char: [78, 52], accent: '#2dd4bf', bannerBg: 'rgba(15, 118, 110, 0.94)',icon: '🦐', short: 'Vựa Hải Sản',   title: 'VỰA HẢI SẢN VŨNG TÀU' },
+    mystery:   { poi: [77, 66], hit: [77, 77], char: [65, 76], accent: '#c084fc', bannerBg: 'rgba(88, 28, 135, 0.94)', icon: '🌿', short: 'Tiệm Gia Vị',   title: 'TIỆM GIA VỊ PHỐ CỔ' },
+  };
+
+  const CHEF_CLUSTER_OFFSETS = [
+    [0, 0], [8.2, 4.4], [-8.2, 4.4], [5.8, -4.8], [-5.8, -4.8], [10.4, 0.8], [-10.4, 0.8], [0, 7.6],
+  ];
+
+  const SHOP_ORDER = ['fruit', 'vegetable', 'chop', 'island', 'carbs', 'dairy', 'mystery'];
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  const KNOWN_CHEF_IDS = ['lola', 'angus', 'chen', 'lucrezia', 'hai', 'sau', 'tam', 'muoi'];
+
+  // Ben Thanh Clock Tower roundabout ring waypoints (clockwise) so walking chefs follow real streets!
+  const ROUNDABOUT_RING = [
+    [36, 39], // 0 NW (outside Fruit)
+    [50, 32], // 1 N  (north road)
+    [64, 39], // 2 NE (outside Carbs)
+    [68, 53], // 3 E  (east road to Seafood)
+    [64, 68], // 4 SE (southeast road to Spice)
+    [50, 74], // 5 S  (front of Ben Thanh)
+    [36, 68], // 6 SW (southwest road to Butcher)
+    [31, 53], // 7 W  (west road to Vegetable)
+  ];
+
+  // Clock Tower central obstacle ellipse (in % map space)
+  const TOWER_CX = 50, TOWER_CY = 50, TOWER_RX = 11.5, TOWER_RY = 15.5;
+
+  function isInsideTower(x, y) {
+    const dx = (x - TOWER_CX) / TOWER_RX;
+    const dy = (y - TOWER_CY) / TOWER_RY;
+    return (dx * dx + dy * dy) < 1;
+  }
+
+  function pushOutOfTower(x, y) {
+    let cx = clamp(x, 8, 92);
+    let cy = clamp(y, 24, 86);
+    if (isInsideTower(cx, cy)) {
+      const dx = (cx - TOWER_CX) / TOWER_RX;
+      const dy = (cy - TOWER_CY) / TOWER_RY;
+      const len = Math.hypot(dx, dy) || 0.001;
+      cx = clamp(TOWER_CX + (dx / len) * (TOWER_RX + 1.4), 8, 92);
+      cy = clamp(TOWER_CY + (dy / len) * (TOWER_RY + 1.4), 24, 86);
     }
-    return tex;
+    return [cx, cy];
   }
 
-  function tagMaterialSRGB(mat, THREE) {
-    if (!mat || !THREE || THREE.sRGBEncoding === undefined) return;
-    const mats = Array.isArray(mat) ? mat : [mat];
-    for (let i = 0; i < mats.length; i++) {
-      const m = mats[i];
-      if (!m) continue;
-      if (m.map && m.map.encoding !== THREE.sRGBEncoding) {
-        m.map.encoding = THREE.sRGBEncoding;
-        m.map.needsUpdate = true;
-        m.needsUpdate = true;
-      }
-      if (m.emissiveMap && m.emissiveMap.encoding !== THREE.sRGBEncoding) {
-        m.emissiveMap.encoding = THREE.sRGBEncoding;
-        m.emissiveMap.needsUpdate = true;
-        m.needsUpdate = true;
-      }
+  function segmentHitsTower(x1, y1, x2, y2) {
+    for (let i = 1; i <= 7; i++) {
+      const t = i / 8;
+      if (isInsideTower(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)) return true;
     }
-  }
-
-  function ensureSceneColorTexturesSRGB(ctx, fullTraverse) {
-    if (!ctx || !ctx.THREE || ctx.THREE.sRGBEncoding === undefined) return;
-    const { THREE, scene, interactive3DCards, interactive3DShelves } = ctx;
-    if (fullTraverse && scene && typeof scene.traverse === 'function') {
-      scene.traverse(obj => {
-        if (obj && obj.isMesh && obj.material) {
-          tagMaterialSRGB(obj.material, THREE);
-        }
-      });
-      return;
-    }
-    if (Array.isArray(interactive3DCards)) {
-      for (let i = 0; i < interactive3DCards.length; i++) {
-        const m = interactive3DCards[i];
-        if (m && m.material) tagMaterialSRGB(m.material, THREE);
-      }
-    }
-    if (Array.isArray(interactive3DShelves)) {
-      for (let i = 0; i < interactive3DShelves.length; i++) {
-        const m = interactive3DShelves[i];
-        if (m && m.material) tagMaterialSRGB(m.material, THREE);
-      }
-    }
-  }
-
-  function resolveSceneRefs(ctx) {
-    const out = {
-      tableMesh: ctx.tableMesh || null,
-      boardBaseMesh: ctx.boardBaseMesh || null,
-      boardFaceMesh: ctx.boardFaceMesh || null,
-      sandTimerGroup: ctx.sandTimerGroup || null,
-      gourmetDeck: ctx.gourmetDeck || null,
-      basicDeck: ctx.basicDeck || null,
-      garbageBagGroup: ctx.garbageBagGroup || null,
-      actionDeckMesh: ctx.actionDeckMesh || null,
-      keyLight: ctx.keyLight || null,
-      fillLight: ctx.fillLight || null,
-      ambientLight: null,
-    };
-    const scene = ctx.scene;
-    if (!scene || !Array.isArray(scene.children)) return out;
-    const bcz = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-
-    for (let i = 0; i < scene.children.length; i++) {
-      const ch = scene.children[i];
-      if (!ch) continue;
-      if (ch.isAmbientLight && !out.ambientLight) {
-        out.ambientLight = ch;
-      } else if (ch.isDirectionalLight) {
-        if (ch.castShadow && !out.keyLight) out.keyLight = ch;
-        else if (!ch.castShadow && !out.fillLight) out.fillLight = ch;
-      } else if (ch.isMesh && ch.geometry) {
-        const gp = ch.geometry.parameters || {};
-        if (!out.tableMesh && ch.geometry.type === 'BoxGeometry' && gp.width >= 80 && gp.depth >= 60) {
-          out.tableMesh = ch;
-        } else if (!out.boardBaseMesh && ch.geometry.type === 'BoxGeometry' && gp.width >= 27 && gp.width <= 29 && gp.depth >= 19 && gp.depth <= 21) {
-          out.boardBaseMesh = ch;
-        } else if (!out.boardFaceMesh && ch.geometry.type === 'PlaneGeometry' && gp.width >= 27 && gp.height >= 19) {
-          out.boardFaceMesh = ch;
-        } else if (ch.geometry.type === 'BoxGeometry' && gp.width >= 2.2 && gp.width <= 2.6 && gp.depth >= 3.2 && gp.depth <= 3.6 && ch.position.x < -14) {
-          if (ch.position.z < bcz && !out.gourmetDeck) out.gourmetDeck = ch;
-          else if (ch.position.z >= bcz && !out.basicDeck) out.basicDeck = ch;
-        } else if (!out.actionDeckMesh && ch.geometry.type === 'BoxGeometry' && gp.width >= 1.5 && gp.width <= 1.75 && gp.depth >= 2.0 && gp.depth <= 2.35 && ch.position.x > 3 && ch.position.x < 6) {
-          out.actionDeckMesh = ch;
-        }
-      } else if (ch.isGroup) {
-        if (!out.sandTimerGroup && ch.position && ch.position.x > 15 && ch.children && ch.children.length >= 7) {
-          out.sandTimerGroup = ch;
-        } else if (!out.garbageBagGroup && ch.position && ch.position.x < -3.5 && ch.position.x > -6.0 && Math.abs(ch.position.z - (bcz + 0.3)) < 1.2) {
-          out.garbageBagGroup = ch;
-        }
-      }
-    }
-    return out;
-  }
-
-  function getLanternGlowTexture(THREE) {
-    if (sceneState.lanternGlowTex) return sceneState.lanternGlowTex;
-    sceneState.lanternGlowTex = makeTex(THREE, (ctx, w, h) => {
-      const g = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2);
-      g.addColorStop(0, 'rgba(255, 232, 168, 0.92)');
-      g.addColorStop(0.32, 'rgba(245, 166, 56, 0.45)');
-      g.addColorStop(0.7, 'rgba(217, 102, 28, 0.12)');
-      g.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, h);
-    }, 96, 96);
-    return sceneState.lanternGlowTex;
-  }
-
-  // ------------------------------------------
-  // 3A-v2. INDOCHINE COLLECTOR'S EDITION: LIGHTING, PMREM, WALNUT MARQUETRY, COLLECTOR BOARD & HEIRLOOM PROPS
-  // ------------------------------------------
-  function setupIndochineLightingAndEnv(ctx, refs) {
-    if (sceneState.lightingUpgraded) return;
-    sceneState.lightingUpgraded = true;
-    const { THREE, scene, renderer } = ctx;
-
-    // 1. Filmic tone mapping & true sRGB color pipeline
-    if (renderer) {
-      if (THREE.ACESFilmicToneMapping !== undefined) {
-        renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      }
-      renderer.toneMappingExposure = 1.08;
-      if (THREE.sRGBEncoding !== undefined) {
-        renderer.outputEncoding = THREE.sRGBEncoding;
-      }
-    }
-
-    // 2. Deep espresso-lacquer atmospheric backdrop
-    scene.background = new THREE.Color(0x0b0604);
-    if (scene.fog) {
-      if (scene.fog.color && typeof scene.fog.color.setHex === 'function') {
-        scene.fog.color.setHex(0x0b0604);
-      }
-      if (typeof scene.fog.density === 'number') {
-        scene.fog.density = 0.0036;
-      }
-    }
-
-    // 3. Offline procedural Saigon Fine-Dining Bistro Environment Map via PMREMGenerator
-    if (renderer && typeof THREE.PMREMGenerator === 'function') {
-      try {
-        const envTex = makeTex(THREE, (c, w, h) => {
-          // Vertical studio gradient: deep espresso ceiling -> warm bistro horizon -> dark walnut floor
-          const bg = c.createLinearGradient(0, 0, 0, h);
-          bg.addColorStop(0.0, '#120905');
-          bg.addColorStop(0.24, '#24130a');
-          bg.addColorStop(0.46, '#3d2211');
-          bg.addColorStop(0.56, '#1f1108');
-          bg.addColorStop(1.0, '#0a0503');
-          c.fillStyle = bg;
-          c.fillRect(0, 0, w, h);
-
-          // Warm overhead Saigon brass chandelier softboxes (creates gleaming metallic highlights!)
-          const lamps = [
-            { x: w * 0.28, y: h * 0.22, rx: w * 0.14, ry: h * 0.13, col: 'rgba(255, 236, 186, 0.92)' },
-            { x: w * 0.62, y: h * 0.18, rx: w * 0.18, ry: h * 0.14, col: 'rgba(255, 224, 152, 0.85)' },
-            { x: w * 0.84, y: h * 0.34, rx: w * 0.12, ry: h * 0.10, col: 'rgba(246, 184, 88, 0.55)' },
-            { x: w * 0.12, y: h * 0.38, rx: w * 0.13, ry: h * 0.10, col: 'rgba(126, 212, 202, 0.32)' },
-          ];
-          lamps.forEach(lp => {
-            c.save();
-            c.translate(lp.x, lp.y);
-            c.scale(1, lp.ry / lp.rx);
-            const g = c.createRadialGradient(0, 0, 2, 0, 0, lp.rx);
-            g.addColorStop(0, lp.col);
-            g.addColorStop(0.45, lp.col.replace(/[\d.]+\)$/, '0.32)'));
-            g.addColorStop(1, 'rgba(0,0,0,0)');
-            c.fillStyle = g;
-            c.beginPath();
-            c.arc(0, 0, lp.rx, 0, Math.PI * 2);
-            c.fill();
-            c.restore();
-          });
-
-          // Subtle warm candlelight rim band along horizon
-          const rim = c.createLinearGradient(0, h * 0.44, 0, h * 0.56);
-          rim.addColorStop(0, 'rgba(255, 202, 120, 0)');
-          rim.addColorStop(0.5, 'rgba(245, 186, 98, 0.28)');
-          rim.addColorStop(1, 'rgba(255, 202, 120, 0)');
-          c.fillStyle = rim;
-          c.fillRect(0, h * 0.44, w, h * 0.12);
-        }, 512, 256);
-
-        if (THREE.EquirectangularReflectionMapping !== undefined) {
-          envTex.mapping = THREE.EquirectangularReflectionMapping;
-        }
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        if (typeof pmrem.compileEquirectangularShader === 'function') {
-          pmrem.compileEquirectangularShader();
-        }
-        const envRT = pmrem.fromEquirectangular(envTex);
-        if (envRT && envRT.texture) {
-          scene.environment = envRT.texture;
-          sceneState.envRT = envRT;
-        }
-        envTex.dispose();
-        pmrem.dispose();
-      } catch (_) {}
-    }
-
-    // 4. Studio Light Rig Calibration (Warm Indochine Candlelight Key + Jade Rim + Hemisphere Bounce)
-    if (refs.ambientLight) {
-      refs.ambientLight.color.setHex(0xffe8c8);
-      refs.ambientLight.intensity = 0.28;
-    }
-    if (typeof THREE.HemisphereLight === 'function') {
-      const hemi = new THREE.HemisphereLight(0xffe8c2, 0x1a0d06, 0.54);
-      hemi.name = 'VdbIndochineHemiLight';
-      scene.add(hemi);
-    }
-    if (refs.keyLight) {
-      refs.keyLight.color.setHex(0xfff1d6);
-      refs.keyLight.intensity = 1.32;
-      if (refs.keyLight.shadow) {
-        refs.keyLight.shadow.bias = -0.00025;
-      }
-    }
-    if (refs.fillLight) {
-      refs.fillLight.color.setHex(0x7fd4ca);
-      refs.fillLight.intensity = 0.34;
-    }
-  }
-
-  function upgradeTabletop(ctx, refs) {
-    const tableMesh = refs.tableMesh;
-    if (!tableMesh || sceneState.tableUpgraded) return;
-    sceneState.tableUpgraded = true;
-    const { THREE } = ctx;
-    const bcz = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-
-    // Deterministic pseudo-random for rich, repeatable hand-rubbed walnut grain
-    let seed = 4219;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-
-    const walnutTex = makeTex(THREE, (c, w, h) => {
-      const plankCount = 9;
-      const pw = w / plankCount;
-      const tones = ['#26130a', '#2e180d', '#1f1008', '#341b0f', '#29150b', '#221108', '#311a0e', '#251209', '#2b160c'];
-
-      for (let p = 0; p < plankCount; p++) {
-        const x0 = p * pw;
-        // Plank base gradient
-        const pg = c.createLinearGradient(x0, 0, x0 + pw, 0);
-        pg.addColorStop(0, '#190c06');
-        pg.addColorStop(0.08, tones[p % tones.length]);
-        pg.addColorStop(0.55, tones[(p + 2) % tones.length]);
-        pg.addColorStop(0.94, tones[p % tones.length]);
-        pg.addColorStop(1, '#140904');
-        c.fillStyle = pg;
-        c.fillRect(x0, 0, pw + 1, h);
-
-        // Organic flowing walnut grain fibers
-        const freq = 0.004 + rand() * 0.003;
-        const phase = rand() * Math.PI * 2;
-        for (let g = 0; g < 34; g++) {
-          const gx = x0 + 4 + rand() * (pw - 8);
-          const isWarm = g % 3 === 0;
-          c.strokeStyle = isWarm ? 'rgba(182, 118, 62, 0.065)' : 'rgba(9, 4, 2, 0.14)';
-          c.lineWidth = 0.8 + rand() * 2.2;
-          c.beginPath();
-          for (let y = 0; y <= h; y += 32) {
-            const wave = Math.sin(y * freq + phase + g * 0.35) * (3.5 + (g % 5));
-            const px = clamp(gx + wave, x0 + 2, x0 + pw - 2);
-            if (y === 0) c.moveTo(px, y);
-            else c.lineTo(px, y);
-          }
-          c.stroke();
-        }
-
-        // Subtle cathedral woodfigure oval highlights
-        for (let k = 0; k < 2; k++) {
-          const kx = x0 + pw * (0.28 + rand() * 0.44);
-          const ky = h * (0.2 + rand() * 0.6);
-          c.save();
-          c.translate(kx, ky);
-          c.scale(0.32, 1.8);
-          const kg = c.createRadialGradient(0, 0, 2, 0, 0, pw * 0.72);
-          kg.addColorStop(0, 'rgba(154, 96, 48, 0.06)');
-          kg.addColorStop(0.55, 'rgba(18, 8, 4, 0.08)');
-          kg.addColorStop(1, 'rgba(0, 0, 0, 0)');
-          c.fillStyle = kg;
-          c.beginPath();
-          c.arc(0, 0, pw * 0.72, 0, Math.PI * 2);
-          c.fill();
-          c.restore();
-        }
-
-        // Crisp bevel plank seam
-        c.fillStyle = 'rgba(7, 3, 1, 0.78)';
-        c.fillRect(x0, 0, 2.5, h);
-        c.fillStyle = 'rgba(255, 206, 150, 0.045)';
-        c.fillRect(x0 + 2.5, 0, 1.2, h);
-      }
-
-      // Subtle inlaid antique-brass marquetry frame generously surrounding the central board & side props
-      // BoxGeometry(88, 1.8, 66) top face maps world x in [-44..44] -> [0..w], z in [-33..33] -> [0..h]
-      const toU = wx => ((wx + 44) / 88) * w;
-      const toV = wz => ((wz + 33) / 66) * h;
-      const mx1 = toU(-20.4), mx2 = toU(20.4);
-      const my1 = toV(bcz - 13.4), my2 = toV(bcz + 13.8);
-
-      c.save();
-      c.strokeStyle = 'rgba(218, 178, 98, 0.34)';
-      c.lineWidth = 3.2;
-      c.strokeRect(mx1, my1, mx2 - mx1, my2 - my1);
-      c.strokeStyle = 'rgba(218, 178, 98, 0.16)';
-      c.lineWidth = 1.4;
-      c.strokeRect(mx1 + 10, my1 + 10, (mx2 - mx1) - 20, (my2 - my1) - 20);
-
-      // Mitered brass corner diamond inlays
-      const corners = [[mx1, my1], [mx2, my1], [mx1, my2], [mx2, my2]];
-      corners.forEach(([cx, cy]) => {
-        c.save();
-        c.translate(cx, cy);
-        c.rotate(Math.PI / 4);
-        c.fillStyle = 'rgba(226, 186, 108, 0.42)';
-        c.fillRect(-5.5, -5.5, 11, 11);
-        c.strokeStyle = 'rgba(18, 9, 4, 0.7)';
-        c.lineWidth = 1.5;
-        c.strokeRect(-5.5, -5.5, 11, 11);
-        c.restore();
-      });
-      c.restore();
-
-      // Warm overhead Saigon candlelight pool centered under the board + moody outer table vignette
-      const poolX = toU(0);
-      const poolY = toV(bcz);
-      const warmPool = c.createRadialGradient(poolX, poolY, 70, poolX, poolY, w * 0.56);
-      warmPool.addColorStop(0, 'rgba(255, 212, 146, 0.15)');
-      warmPool.addColorStop(0.48, 'rgba(196, 132, 68, 0.04)');
-      warmPool.addColorStop(0.78, 'rgba(14, 7, 3, 0.30)');
-      warmPool.addColorStop(1, 'rgba(6, 3, 1, 0.68)');
-      c.fillStyle = warmPool;
-      c.fillRect(0, 0, w, h);
-    }, 1024, 1024);
-
-    // Linear wood-grain bump map for tactile satin walnut reflections
-    const bumpTex = makeTex(THREE, (c, w, h) => {
-      c.fillStyle = '#808080';
-      c.fillRect(0, 0, w, h);
-      const plankCount = 9;
-      const pw = w / plankCount;
-      for (let p = 0; p < plankCount; p++) {
-        const x0 = p * pw;
-        c.fillStyle = '#242424';
-        c.fillRect(x0, 0, 2, h);
-        for (let g = 0; g < 26; g++) {
-          const gx = x0 + 2 + ((g * 19 + p * 7) % Math.max(4, Math.floor(pw - 4)));
-          c.fillStyle = g % 2 === 0 ? '#939393' : '#6c6c6c';
-          c.fillRect(gx, 0, 1.2, h);
-        }
-      }
-    }, 512, 512, true);
-
-    if (tableMesh.material && tableMesh.material.map) {
-      try { tableMesh.material.map.dispose(); } catch (_) {}
-    }
-    tableMesh.material = new THREE.MeshStandardMaterial({
-      map: walnutTex,
-      bumpMap: bumpTex,
-      bumpScale: 0.04,
-      roughness: 0.42,
-      metalness: 0.06,
-      envMapIntensity: 0.72,
-    });
-    tableMesh.receiveShadow = true;
-  }
-
-  function buildCollectorBoardTexture(THREE) {
-    return makeTex(THREE, (ctx, w, h) => {
-      // 1. Deep Imperial Jade-Obsidian Lacquer Board Surface
-      const baseGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, 160, w * 0.5, h * 0.5, w * 0.64);
-      baseGrad.addColorStop(0, '#0f2425');
-      baseGrad.addColorStop(0.58, '#081517');
-      baseGrad.addColorStop(1, '#040a0c');
-      ctx.fillStyle = baseGrad;
-      ctx.fillRect(0, 0, w, h);
-
-      // Subtle fine silk-linen weave micro-texture
-      ctx.strokeStyle = 'rgba(224, 190, 120, 0.024)';
-      ctx.lineWidth = 1;
-      for (let x = 0; x < w; x += 28) {
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-      }
-      for (let y = 0; y < h; y += 28) {
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-      }
-
-      // Subtle tactile Collector's Edition fold seams
-      ctx.strokeStyle = 'rgba(2, 5, 7, 0.68)';
-      ctx.lineWidth = 5;
-      ctx.beginPath(); ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
-
-      // Double hairline antique champagne-gold perimeter frame
-      ctx.strokeStyle = '#d4aa54';
-      ctx.lineWidth = 7;
-      ctx.strokeRect(14, 14, w - 28, h - 28);
-      ctx.strokeStyle = 'rgba(232, 200, 128, 0.42)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(24, 24, w - 48, h - 48);
-
-      // Vietnamese "Hoa Văn Kỷ Hà" geometric corner frets
-      const drawCornerFret = (cx, cy, sx, sy) => {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.scale(sx, sy);
-        ctx.strokeStyle = '#e2be6c';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.moveTo(0, 44); ctx.lineTo(0, 0); ctx.lineTo(44, 0);
-        ctx.moveTo(0, 26); ctx.lineTo(26, 26); ctx.lineTo(26, 0);
-        ctx.moveTo(12, 12); ctx.lineTo(12, 0);
-        ctx.stroke();
-        ctx.fillStyle = '#f3d996';
-        ctx.fillRect(4, 4, 5, 5);
-        ctx.restore();
-      };
-      drawCornerFret(18, 18, 1, 1);
-      drawCornerFret(w - 18, 18, -1, 1);
-      drawCornerFret(18, h - 18, 1, -1);
-      drawCornerFret(w - 18, h - 18, -1, -1);
-
-      // 2. CENTRAL HUB: THE ISLAND (CHỢ BẾN THÀNH) — Saigon Gạch Bông Mosaic Plaza
-      const islandW = w * 0.48;
-      const islandH = h * 0.49;
-      const islandX = (w - islandW) / 2;
-      const islandY = (h - islandH) / 2;
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(islandX, islandY, islandW, islandH);
-      ctx.clip();
-
-      // Deep Imperial Jade-Slate foundation
-      const islBg = ctx.createRadialGradient(w / 2, h / 2, 40, w / 2, h / 2, islandW * 0.65);
-      islBg.addColorStop(0, '#133032');
-      islBg.addColorStop(0.65, '#0b2022');
-      islBg.addColorStop(1, '#071517');
-      ctx.fillStyle = islBg;
-      ctx.fillRect(islandX, islandY, islandW, islandH);
-
-      // Authentic Saigon Gạch Bông (Indochine cement tile) diamond & 4-petal rosette mosaic
-      const tileSize = 68;
-      for (let ty = islandY - 12; ty < islandY + islandH + tileSize; ty += tileSize) {
-        for (let tx = islandX - 12; tx < islandX + islandW + tileSize; tx += tileSize) {
-          const rIdx = Math.floor((ty - islandY) / tileSize);
-          const cIdx = Math.floor((tx - islandX) / tileSize);
-          const alt = (rIdx + cIdx) % 2 === 0;
-          ctx.fillStyle = alt ? 'rgba(20, 56, 58, 0.46)' : 'rgba(9, 28, 30, 0.46)';
-          ctx.fillRect(tx, ty, tileSize - 1, tileSize - 1);
-
-          // Tile grout hairline
-          ctx.strokeStyle = 'rgba(218, 182, 108, 0.08)';
-          ctx.lineWidth = 1;
-          ctx.strokeRect(tx, ty, tileSize, tileSize);
-
-          // Subtle Indochine 4-petal geometric diamond motif inside each cement tile
-          const cx = tx + tileSize * 0.5;
-          const cy = ty + tileSize * 0.5;
-          const dr = tileSize * 0.30;
-          ctx.strokeStyle = alt ? 'rgba(226, 192, 122, 0.14)' : 'rgba(94, 234, 212, 0.10)';
-          ctx.lineWidth = 1.4;
-          ctx.beginPath();
-          ctx.moveTo(cx, cy - dr);
-          ctx.lineTo(cx + dr, cy);
-          ctx.lineTo(cx, cy + dr);
-          ctx.lineTo(cx - dr, cy);
-          ctx.closePath();
-          ctx.stroke();
-
-          ctx.fillStyle = alt ? 'rgba(226, 192, 122, 0.12)' : 'rgba(94, 234, 212, 0.08)';
-          ctx.beginPath();
-          ctx.arc(cx, cy, 4.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      ctx.restore();
-
-      // Double gold-and-jade plaza border
-      ctx.strokeStyle = '#d4aa54';
-      ctx.lineWidth = 5;
-      ctx.strokeRect(islandX, islandY, islandW, islandH);
-      ctx.strokeStyle = 'rgba(94, 234, 212, 0.45)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(islandX + 8, islandY + 8, islandW - 16, islandH - 16);
-
-      // Editorial Saigon Fine-Dining Title Cartouche (same rect as original)
-      const banX = islandX + 24, banY = islandY + 20, banW = islandW - 48, banH = 108;
-      const banGrad = ctx.createLinearGradient(banX, banY, banX, banY + banH);
-      banGrad.addColorStop(0, '#160d09');
-      banGrad.addColorStop(1, '#0a0705');
-      ctx.fillStyle = banGrad;
-      ctx.fillRect(banX, banY, banW, banH);
-      ctx.strokeStyle = '#d8ae56';
-      ctx.lineWidth = 3.5;
-      ctx.strokeRect(banX, banY, banW, banH);
-      ctx.strokeStyle = 'rgba(243, 216, 148, 0.35)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(banX + 6, banY + 6, banW - 12, banH - 12);
-
-      // Champagne-gold serif title
-      const titleGrad = ctx.createLinearGradient(0, banY + 18, 0, banY + 70);
-      titleGrad.addColorStop(0, '#fff4cf');
-      titleGrad.addColorStop(0.55, '#e2b75b');
-      titleGrad.addColorStop(1, '#bd8930');
-      ctx.fillStyle = titleGrad;
-      ctx.font = '700 38px Georgia, "Times New Roman", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'alphabetic';
-      fitCanvasText(ctx, '✦  VUA ĐẦU BẾP VIỆT NAM  ✦', w / 2, islandY + 64, islandW - 84);
-      ctx.fillStyle = '#a7e3d8';
-      ctx.font = '700 18px system-ui, -apple-system, sans-serif';
-      fitCanvasText(ctx, 'CHỢ BẾN THÀNH  •  ĐẢO TRUNG TÂM  (KHÔNG ĐẤU GIÁ • KHÔNG KỸ NĂNG)', w / 2, islandY + 102, islandW - 76);
-
-      // Left Circular Medallion: Kitchen Hamper & Discard Tray (exact coords: islandX+145, islandY+260, r=96)
-      const gx = islandX + 145, gy = islandY + 260;
-      ctx.beginPath();
-      ctx.arc(gx, gy, 96, 0, Math.PI * 2);
-      ctx.fillStyle = '#18100d';
-      ctx.fill();
-      ctx.strokeStyle = '#b91c1c';
-      ctx.lineWidth = 5;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(gx, gy, 86, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(218, 178, 98, 0.55)';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.fillStyle = '#fca5a5';
-      ctx.font = '800 18px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('ĐỔ RÁC $100', gx, gy - 12);
-      ctx.fillStyle = '#d6c7b2';
-      ctx.font = '700 15px system-ui, sans-serif';
-      ctx.fillText('KHAY BỎ ($0)', gx, gy + 18);
-
-      // Center Lacquer Plaque: Upgrades & Chocolate Exchange (exact coords: w/2-155, islandY+160, 310x190)
-      const ux = w / 2 - 155, uy = islandY + 160;
-      const uGrad = ctx.createLinearGradient(ux, uy, ux, uy + 190);
-      uGrad.addColorStop(0, '#162038');
-      uGrad.addColorStop(1, '#0d1426');
-      ctx.fillStyle = uGrad;
-      ctx.fillRect(ux, uy, 310, 190);
-      ctx.strokeStyle = '#d8ae56';
-      ctx.lineWidth = 3.5;
-      ctx.strokeRect(ux, uy, 310, 190);
-      ctx.strokeStyle = 'rgba(232, 200, 128, 0.35)';
-      ctx.lineWidth = 1.4;
-      ctx.strokeRect(ux + 7, uy + 7, 296, 176);
-
-      ctx.fillStyle = '#f6dfa4';
-      ctx.font = '700 21px Georgia, "Times New Roman", serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('🛠️ NÂNG CẤP ($200–$400)', w / 2, islandY + 208);
-      ctx.fillStyle = '#d6d3d1';
-      ctx.font = '700 16px system-ui, sans-serif';
-      ctx.fillText('🔥 Bếp Đôi • 📣 Quảng Cáo • 🧊 Kho', w / 2, islandY + 244);
-      ctx.strokeStyle = 'rgba(216, 174, 86, 0.32)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.moveTo(ux + 28, islandY + 266); ctx.lineTo(ux + 282, islandY + 266); ctx.stroke();
-      ctx.fillStyle = '#f5ca6b';
-      ctx.font = '800 19px system-ui, sans-serif';
-      ctx.fillText('🍫 BÁN SÔ-CÔ-LA = +$500', w / 2, islandY + 306);
-
-      // Right Card Bay: Action Card Deck (exact coords: islandX + islandW - 220, islandY + 165, 165x185)
-      const ax = islandX + islandW - 220, ay = islandY + 165;
-      const aGrad = ctx.createLinearGradient(ax, ay, ax, ay + 185);
-      aGrad.addColorStop(0, '#09382d');
-      aGrad.addColorStop(1, '#052019');
-      ctx.fillStyle = aGrad;
-      ctx.fillRect(ax, ay, 165, 185);
-      ctx.strokeStyle = '#d4aa54';
-      ctx.lineWidth = 3.5;
-      ctx.strokeRect(ax, ay, 165, 185);
-      ctx.strokeStyle = 'rgba(94, 234, 212, 0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(ax + 7, ay + 7, 151, 171);
-      ctx.fillStyle = '#bbf7d0';
-      ctx.font = '800 19px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      fitCanvasText(ctx, 'THẺ HÀNH ĐỘNG', ax + 82, islandY + 244, 144);
-      ctx.fillStyle = '#f8e3a8';
-      ctx.font = '700 27px Georgia, "Times New Roman", serif';
-      ctx.fillText('$200', ax + 82, islandY + 288);
-
-      // Bottom Island Ribbon: Saigon Ivory-Parchment Gold-Trimmed Ledger (exact coords)
-      const rx = islandX + 55, ry = islandY + islandH - 115, rw = islandW - 110, rh = 82;
-      const ribGrad = ctx.createLinearGradient(rx, ry, rx, ry + rh);
-      ribGrad.addColorStop(0, '#f9f0da');
-      ribGrad.addColorStop(1, '#e8d5ac');
-      ctx.fillStyle = ribGrad;
-      ctx.fillRect(rx, ry, rw, rh);
-      ctx.strokeStyle = '#b78a34';
-      ctx.lineWidth = 4;
-      ctx.strokeRect(rx, ry, rw, rh);
-      ctx.strokeStyle = '#115e59';
-      ctx.lineWidth = 1.6;
-      ctx.strokeRect(rx + 6, ry + 6, rw - 12, rh - 12);
-      ctx.fillStyle = '#1f130b';
-      ctx.font = '800 22px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'center';
-      fitCanvasText(ctx, '💵 THU NHẬP NGÀY: $300 NỀN  ✦  +QUẢNG CÁO  ✦  MỐC 3·7·12⭐ → 20⭐ THẮNG', w / 2, islandY + islandH - 65, islandW - 138);
-
-      // 3. 6 CURATED JEWEL-TONE LACQUER MARKET STALLS (PIXEL-EXACT SLOT ALIGNMENT!)
-      const drawMarketZone = (x, y, mw, mh, bgTop, bgBot, accent, goldTrim, title, price) => {
-        const g = ctx.createLinearGradient(x, y, x, y + mh);
-        g.addColorStop(0, bgTop);
-        g.addColorStop(1, bgBot);
-        ctx.fillStyle = g;
-        ctx.fillRect(x, y, mw, mh);
-
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 4.5;
-        ctx.strokeRect(x, y, mw, mh);
-        ctx.strokeStyle = 'rgba(226, 190, 114, 0.42)';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(x + 5, y + 5, mw - 10, mh - 10);
-
-        // Header strip with satin gradient + brushed gold underline
-        const hg = ctx.createLinearGradient(x, y + 6, x, y + 44);
-        hg.addColorStop(0, accent);
-        hg.addColorStop(1, bgTop);
-        ctx.fillStyle = hg;
-        ctx.fillRect(x + 6, y + 6, mw - 12, 38);
-        ctx.fillStyle = goldTrim;
-        ctx.fillRect(x + 6, y + 43, mw - 12, 2);
-
-        ctx.fillStyle = '#fcf6e8';
-        ctx.font = '700 22px Georgia, "Times New Roman", serif';
-        ctx.textAlign = 'left';
-        fitCanvasText(ctx, title, x + 18, y + 32, mw - 112);
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#f8df94';
-        ctx.font = '800 22px system-ui, sans-serif';
-        ctx.fillText(price, x + mw - 16, y + 32);
-
-        // 1 Shelf slot + 3 Counter slots (exact original coordinates)
-        const slotW = (mw - 42) / 4;
-        const slotH = mh - 60;
-        for (let i = 0; i < 4; i++) {
-          const sx = x + 10 + i * (slotW + 7);
-          const sy = y + 50;
-          ctx.fillStyle = i === 0 ? 'rgba(232, 198, 126, 0.11)' : 'rgba(0, 0, 0, 0.28)';
-          ctx.fillRect(sx, sy, slotW, slotH);
-          ctx.strokeStyle = i === 0 ? '#e4be6c' : 'rgba(232, 200, 132, 0.36)';
-          ctx.lineWidth = i === 0 ? 2.5 : 1.6;
-          ctx.strokeRect(sx, sy, slotW, slotH);
-          ctx.fillStyle = i === 0 ? '#f6dfa4' : 'rgba(236, 224, 198, 0.72)';
-          ctx.font = '800 12.5px system-ui, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText(i === 0 ? 'KỆ ÚP' : `QUẦY ${i}`, sx + slotW / 2, sy + slotH - 10);
-        }
-      };
-
-      // Top 3 Markets
-      drawMarketZone(35, 28, w * 0.305, 165, '#3b0b0e', '#1e0506', '#a82222', '#e0b861', '🥩 HÀNG THỊT TƯƠI', '$200');
-      drawMarketZone(w * 0.348, 28, w * 0.305, 165, '#3b2608', '#1f1303', '#b38119', '#eed07f', '🦐 HẢI SẢN VŨNG TÀU', '$200');
-      drawMarketZone(w * 0.665, 28, w * 0.315, 165, '#2b0d45', '#150624', '#7b35b2', '#dfb8ff', '🌿 PHỐ GIA VỊ HUYỀN BÍ', '$300');
-
-      // Bottom Market (Fruit)
-      drawMarketZone(w * 0.22, h - 195, w * 0.56, 165, '#092c44', '#041624', '#126b9c', '#9fdaf5', '🍉 CHỢ HOA QUẢ MIỀN TÂY', '$100');
-
-      // Left Vertical Market: Carbs ($100) — exact coords (35, 212, 175, h - 425)
-      const drawVerticalMarket = (vx, bgTop, bgBot, accent, goldTrim, title, labelColor) => {
-        const vh = h - 425;
-        const g = ctx.createLinearGradient(vx, 212, vx + 175, 212 + vh);
-        g.addColorStop(0, bgTop);
-        g.addColorStop(1, bgBot);
-        ctx.fillStyle = g;
-        ctx.fillRect(vx, 212, 175, vh);
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 4.5;
-        ctx.strokeRect(vx, 212, 175, vh);
-        ctx.strokeStyle = 'rgba(226, 190, 114, 0.42)';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(vx + 5, 217, 165, vh - 10);
-
-        const hg = ctx.createLinearGradient(vx, 218, vx, 262);
-        hg.addColorStop(0, accent);
-        hg.addColorStop(1, bgTop);
-        ctx.fillStyle = hg;
-        ctx.fillRect(vx + 6, 218, 163, 44);
-        ctx.fillStyle = goldTrim;
-        ctx.fillRect(vx + 6, 261, 163, 2);
-
-        ctx.fillStyle = '#fcf6e8';
-        ctx.font = '700 18.5px Georgia, "Times New Roman", serif';
-        ctx.textAlign = 'center';
-        fitCanvasText(ctx, title, vx + 87, 247, 150);
-
-        const sx = vx === 35 ? 52 : (vx + 18);
-        for (let i = 0; i < 4; i++) {
-          const sy = 274 + i * 238;
-          ctx.fillStyle = i === 0 ? 'rgba(232, 198, 126, 0.11)' : 'rgba(0, 0, 0, 0.28)';
-          ctx.fillRect(sx, sy, 140, 215);
-          ctx.strokeStyle = i === 0 ? '#e4be6c' : 'rgba(232, 200, 132, 0.36)';
-          ctx.lineWidth = i === 0 ? 2.5 : 1.6;
-          ctx.strokeRect(sx, sy, 140, 215);
-          ctx.fillStyle = i === 0 ? '#f6dfa4' : labelColor;
-          ctx.font = '800 13.5px system-ui, sans-serif';
-          ctx.fillText(i === 0 ? 'KỆ ÚP' : `QUẦY ${i}`, vx + 87, sy + 200);
-        }
-      };
-
-      drawVerticalMarket(35, '#3b1907', '#1d0b03', '#b45a16', '#f2c87d', '🌾 GẠO & PHỞ $100', '#f4dec0');
-      drawVerticalMarket(w - 210, '#072c18', '#03160c', '#187a46', '#98e5b9', '🥗 RAU CỦ $100', '#d1f2df');
-    }, 2048, 1463);
-  }
-
-  function buildBoardBrassFrame(THREE, boardHeight, boardCenterZ) {
-    const group = new THREE.Group();
-    group.name = 'VdbBoardBrassFrame';
-    group.userData.isDecorative = true;
-
-    const rosewoodMat = new THREE.MeshStandardMaterial({
-      color: 0x220f08,
-      roughness: 0.36,
-      metalness: 0.14,
-      envMapIntensity: 0.9,
-    });
-    const brassMat = new THREE.MeshStandardMaterial({
-      color: 0xdcb35c,
-      roughness: 0.20,
-      metalness: 0.90,
-      envMapIntensity: 1.32,
-    });
-
-    const bw = 28;
-    const bd = 20;
-    const railW = 0.38;
-    const railH = boardHeight + 0.03;
-
-    // 4 beveled dark-rosewood perimeter moldings hugging the 28x20 board snugly
-    const northRail = new THREE.Mesh(new THREE.BoxGeometry(bw + railW * 2, railH, railW), rosewoodMat);
-    northRail.position.set(0, railH * 0.5, boardCenterZ - bd * 0.5 - railW * 0.5);
-    northRail.castShadow = true;
-    northRail.receiveShadow = true;
-
-    const southRail = northRail.clone();
-    southRail.position.z = boardCenterZ + bd * 0.5 + railW * 0.5;
-
-    const westRail = new THREE.Mesh(new THREE.BoxGeometry(railW, railH, bd), rosewoodMat);
-    westRail.position.set(-bw * 0.5 - railW * 0.5, railH * 0.5, boardCenterZ);
-    westRail.castShadow = true;
-    westRail.receiveShadow = true;
-
-    const eastRail = westRail.clone();
-    eastRail.position.x = bw * 0.5 + railW * 0.5;
-
-    group.add(northRail, southRail, westRail, eastRail);
-
-    // Fine brushed-brass inner trim bead running flush along all 4 outer board edges
-    const beadT = 0.065;
-    const beadH = 0.045;
-    const beadY = boardHeight + 0.015;
-    const bN = new THREE.Mesh(new THREE.BoxGeometry(bw + beadT * 2, beadH, beadT), brassMat);
-    bN.position.set(0, beadY, boardCenterZ - bd * 0.5 - beadT * 0.5);
-    const bS = bN.clone();
-    bS.position.z = boardCenterZ + bd * 0.5 + beadT * 0.5;
-    const bW = new THREE.Mesh(new THREE.BoxGeometry(beadT, beadH, bd), brassMat);
-    bW.position.set(-bw * 0.5 - beadT * 0.5, beadY, boardCenterZ);
-    const bE = bW.clone();
-    bE.position.x = bw * 0.5 + beadT * 0.5;
-    group.add(bN, bS, bW, bE);
-
-    // 4 Sculpted Brushed-Brass Collector Corner Brackets with decorative rivets
-    const studGeo = new THREE.SphereGeometry(0.065, 10, 8);
-    const corners = [
-      [-1, -1], [1, -1], [-1, 1], [1, 1],
-    ];
-    corners.forEach(([sx, sz]) => {
-      const cGrp = new THREE.Group();
-      const cx = sx * (bw * 0.5 + railW * 0.55);
-      const cz = boardCenterZ + sz * (bd * 0.5 + railW * 0.55);
-      cGrp.position.set(cx, 0, cz);
-
-      const armX = new THREE.Mesh(new THREE.BoxGeometry(1.55, railH + 0.045, railW + 0.09), brassMat);
-      armX.position.set(-sx * 0.56, (railH + 0.045) * 0.5, 0);
-      armX.castShadow = true;
-      const armZ = new THREE.Mesh(new THREE.BoxGeometry(railW + 0.09, railH + 0.045, 1.55), brassMat);
-      armZ.position.set(0, (railH + 0.045) * 0.5, -sz * 0.56);
-      armZ.castShadow = true;
-
-      const capStud = new THREE.Mesh(studGeo, brassMat);
-      capStud.position.set(0, railH + 0.055, 0);
-      const studX = new THREE.Mesh(studGeo, brassMat);
-      studX.position.set(-sx * 1.12, railH + 0.055, 0);
-      const studZ = new THREE.Mesh(studGeo, brassMat);
-      studZ.position.set(0, railH + 0.055, -sz * 1.12);
-
-      cGrp.add(armX, armZ, capStud, studX, studZ);
-      group.add(cGrp);
-    });
-
-    return group;
-  }
-
-  function upgradeCollectorBoard(ctx, refs, root, boardHeight, boardCenterZ) {
-    if (sceneState.boardUpgraded) return;
-    sceneState.boardUpgraded = true;
-    const { THREE } = ctx;
-
-    // 1. Physical 3D Beveled Rosewood & Brushed-Brass Frame around the board
-    const frame = buildBoardBrassFrame(THREE, boardHeight, boardCenterZ);
-    root.add(frame);
-
-    // 2. Lacquered Rosewood Board Base
-    if (refs.boardBaseMesh) {
-      refs.boardBaseMesh.material = new THREE.MeshStandardMaterial({
-        color: 0x1b0e08,
-        roughness: 0.40,
-        metalness: 0.14,
-        envMapIntensity: 0.85,
-      });
-    }
-
-    // 3. Museum-grade Indochine Lacquer & Saigon Gạch Bông Board Face
-    if (refs.boardFaceMesh) {
-      if (refs.boardFaceMesh.material && refs.boardFaceMesh.material.map) {
-        try { refs.boardFaceMesh.material.map.dispose(); } catch (_) {}
-      }
-      const collectorTex = buildCollectorBoardTexture(THREE);
-      refs.boardFaceMesh.material = new THREE.MeshStandardMaterial({
-        map: collectorTex,
-        roughness: 0.48,
-        metalness: 0.08,
-        envMapIntensity: 0.65,
-      });
-      refs.boardFaceMesh.receiveShadow = true;
-    }
-  }
-
-  function buildGiltCardEdgeTexture(THREE) {
-    return makeTex(THREE, (c, w, h) => {
-      const grad = c.createLinearGradient(0, 0, w, 0);
-      grad.addColorStop(0, '#c89e4b');
-      grad.addColorStop(0.5, '#f2d99a');
-      grad.addColorStop(1, '#b88937');
-      c.fillStyle = grad;
-      c.fillRect(0, 0, w, h);
-      for (let y = 3; y < h; y += 5) {
-        c.fillStyle = y % 10 === 3 ? 'rgba(66, 36, 12, 0.35)' : 'rgba(255, 248, 224, 0.32)';
-        c.fillRect(0, y, w, 1.8);
-      }
-    }, 128, 64);
-  }
-
-  function buildHardcoverDeckLidTexture(THREE, spec) {
-    return makeTex(THREE, (c, w, h) => {
-      const bg = c.createLinearGradient(0, 0, w, h);
-      bg.addColorStop(0, spec.bgTop);
-      bg.addColorStop(1, spec.bgBot);
-      c.fillStyle = bg;
-      c.fillRect(0, 0, w, h);
-
-      // Ornate double gold-foil embossed border
-      c.strokeStyle = spec.gold;
-      c.lineWidth = 8;
-      c.strokeRect(10, 10, w - 20, h - 20);
-      c.strokeStyle = 'rgba(255, 236, 184, 0.55)';
-      c.lineWidth = 2;
-      c.strokeRect(20, 20, w - 40, h - 40);
-
-      // Corner gold diamonds
-      [[20, 20], [w - 20, 20], [20, h - 20], [w - 20, h - 20]].forEach(([cx, cy]) => {
-        c.save();
-        c.translate(cx, cy);
-        c.rotate(Math.PI / 4);
-        c.fillStyle = spec.gold;
-        c.fillRect(-5, -5, 10, 10);
-        c.restore();
-      });
-
-      // Decorative subtle top & bottom dividers
-      c.strokeStyle = 'rgba(232, 196, 118, 0.45)';
-      c.lineWidth = 2;
-      c.beginPath(); c.moveTo(42, 54); c.lineTo(w - 42, 54); c.stroke();
-      c.beginPath(); c.moveTo(42, h - 48); c.lineTo(w - 42, h - 48); c.stroke();
-
-      c.textAlign = 'center';
-      c.textBaseline = 'middle';
-      c.fillStyle = '#f9e6b2';
-      c.font = 'italic 700 28px Georgia, "Times New Roman", serif';
-      fitCanvasText(c, spec.eyebrow, w / 2, 86, w - 56);
-
-      c.fillStyle = spec.goldBright;
-      c.font = '700 40px Georgia, "Times New Roman", serif';
-      fitCanvasText(c, spec.title, w / 2, 140, w - 44);
-
-      if (spec.sub) {
-        c.fillStyle = '#f8df94';
-        c.font = '800 32px system-ui, sans-serif';
-        fitCanvasText(c, spec.sub, w / 2, 198, w - 52);
-      }
-
-      c.font = '48px sans-serif';
-      c.fillText(spec.icon, w / 2, spec.sub ? 256 : 226);
-    }, 256, 340);
-  }
-
-  function upgradeHeirloomProps(ctx, refs) {
-    if (sceneState.propsUpgraded) return;
-    sceneState.propsUpgraded = true;
-    const { THREE } = ctx;
-
-    const antiqueBrassMat = new THREE.MeshStandardMaterial({
-      color: 0xdcb35c,
-      roughness: 0.20,
-      metalness: 0.90,
-      envMapIntensity: 1.35,
-    });
-    const darkRosewoodMat = new THREE.MeshStandardMaterial({
-      color: 0x261108,
-      roughness: 0.36,
-      metalness: 0.14,
-      envMapIntensity: 0.85,
-    });
-
-    // 1. Ornate Brass & Crystal Hourglass (preserve topSandMesh/botSandMesh refs intact!)
-    if (refs.sandTimerGroup && !refs.sandTimerGroup.userData._aaaUpgraded) {
-      refs.sandTimerGroup.userData._aaaUpgraded = true;
-      const crystalMat = new THREE.MeshStandardMaterial({
-        color: 0xf0f9ff,
-        transparent: true,
-        opacity: 0.30,
-        roughness: 0.06,
-        metalness: 0.18,
-        envMapIntensity: 1.45,
-        depthWrite: false,
-      });
-      const champagneSandMat = new THREE.MeshStandardMaterial({
-        color: 0xebb94d,
-        roughness: 0.50,
-        metalness: 0.22,
-        emissive: new THREE.Color(0x3a2404),
-        emissiveIntensity: 0.14,
-      });
-
-      refs.sandTimerGroup.children.forEach(ch => {
-        if (!ch || !ch.isMesh || !ch.geometry) return;
-        const gp = ch.geometry.parameters || {};
-        if (ch.geometry.type === 'CylinderGeometry') {
-          if (gp.radiusTop >= 0.8) {
-            ch.material = darkRosewoodMat;
-          } else {
-            ch.material = antiqueBrassMat;
-          }
-        } else if (ch.geometry.type === 'ConeGeometry') {
-          if (gp.radius >= 0.68) {
-            ch.material = crystalMat;
-          } else {
-            ch.material = champagneSandMat;
-          }
-        }
-      });
-
-      // Add sculpted brass cap bezels, waist collar & top crown finial
-      const baseRing = new THREE.Mesh(new THREE.TorusGeometry(1.12, 0.065, 10, 28), antiqueBrassMat);
-      baseRing.rotation.x = Math.PI / 2;
-      baseRing.position.y = 0.24;
-      const topRing = new THREE.Mesh(new THREE.TorusGeometry(1.12, 0.065, 10, 28), antiqueBrassMat);
-      topRing.rotation.x = Math.PI / 2;
-      topRing.position.y = 3.08;
-      const waistCollar = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.055, 8, 20), antiqueBrassMat);
-      waistCollar.rotation.x = Math.PI / 2;
-      waistCollar.position.y = 1.66;
-      const topFinial = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), antiqueBrassMat);
-      topFinial.position.y = 3.42;
-      refs.sandTimerGroup.add(baseRing, topRing, waistCollar, topFinial);
-    }
-
-    // 2. Gilt-Edged Hardcover Recipe Decks & Action Deck (6-material arrays)
-    const giltEdgeTex = buildGiltCardEdgeTexture(THREE);
-    const giltEdgeMat = new THREE.MeshStandardMaterial({
-      map: giltEdgeTex,
-      roughness: 0.34,
-      metalness: 0.48,
-      envMapIntensity: 1.05,
-    });
-    const deckBottomMat = new THREE.MeshStandardMaterial({ color: 0x160c07, roughness: 0.7 });
-
-    const upgradeDeck = (mesh, spec) => {
-      if (!mesh || mesh.userData._aaaUpgraded) return;
-      mesh.userData._aaaUpgraded = true;
-      if (mesh.material && !Array.isArray(mesh.material) && mesh.material.map) {
-        try { mesh.material.map.dispose(); } catch (_) {}
-      }
-      const lidTex = buildHardcoverDeckLidTexture(THREE, spec);
-      const lidMat = new THREE.MeshStandardMaterial({
-        map: lidTex,
-        roughness: 0.36,
-        metalness: 0.16,
-        envMapIntensity: 0.9,
-      });
-      // BoxGeometry faces: +X, -X, +Y (top), -Y (bottom), +Z, -Z
-      mesh.material = [giltEdgeMat, giltEdgeMat, lidMat, deckBottomMat, giltEdgeMat, giltEdgeMat];
-    };
-
-    upgradeDeck(refs.gourmetDeck, {
-      bgTop: '#241242', bgBot: '#120824', gold: '#d8ae56', goldBright: '#fae29e',
-      eyebrow: 'Món', title: 'ĐẶC SẢN', sub: '', icon: '👑',
-    });
-    upgradeDeck(refs.basicDeck, {
-      bgTop: '#3d1909', bgBot: '#1f0b04', gold: '#d89b44', goldBright: '#f7d88f',
-      eyebrow: 'Món', title: 'CƠ BẢN', sub: '', icon: '🍳',
-    });
-    upgradeDeck(refs.actionDeckMesh, {
-      bgTop: '#083a2c', bgBot: '#041c15', gold: '#d4aa54', goldBright: '#f8e2a0',
-      eyebrow: 'THẺ', title: 'HÀNH ĐỘNG', sub: '$200', icon: '⚡',
-    });
-
-    // 3. Refined Kitchen Service Hamper around Garbage Bag (preserves bounce animation & raycast)
-    if (refs.garbageBagGroup && !refs.garbageBagGroup.userData._aaaUpgraded) {
-      refs.garbageBagGroup.userData._aaaUpgraded = true;
-      const linenSackMat = new THREE.MeshStandardMaterial({
-        color: 0x1e1d20,
-        roughness: 0.80,
-        metalness: 0.08,
-      });
-      refs.garbageBagGroup.children.forEach(ch => {
-        if (!ch || !ch.isMesh || !ch.geometry) return;
-        if (ch.geometry.type === 'TorusGeometry') {
-          ch.material = antiqueBrassMat;
-        } else {
-          ch.material = linenSackMat;
-        }
-      });
-
-      // Sculpted slatted dark-rosewood & brushed-brass kitchen hamper collar around lower half
-      const hamperGrp = new THREE.Group();
-      hamperGrp.name = 'VdbKitchenHamper';
-      const baseDisc = new THREE.Mesh(new THREE.CylinderGeometry(1.02, 0.94, 0.14, 20), darkRosewoodMat);
-      baseDisc.position.y = 0.07;
-      baseDisc.castShadow = true;
-      hamperGrp.add(baseDisc);
-
-      const botHoop = new THREE.Mesh(new THREE.TorusGeometry(1.01, 0.042, 8, 24), antiqueBrassMat);
-      botHoop.rotation.x = Math.PI / 2;
-      botHoop.position.y = 0.22;
-      const topHoop = new THREE.Mesh(new THREE.TorusGeometry(1.09, 0.046, 8, 24), antiqueBrassMat);
-      topHoop.rotation.x = Math.PI / 2;
-      topHoop.position.y = 1.02;
-      hamperGrp.add(botHoop, topHoop);
-
-      const slatGeo = new THREE.BoxGeometry(0.14, 0.96, 0.05);
-      const slatCount = 12;
-      for (let s = 0; s < slatCount; s++) {
-        const a = (s / slatCount) * Math.PI * 2;
-        const r = 1.04;
-        const slat = new THREE.Mesh(slatGeo, darkRosewoodMat);
-        slat.position.set(Math.cos(a) * r, 0.56, Math.sin(a) * r);
-        slat.rotation.y = -a + Math.PI / 2;
-        slat.castShadow = true;
-        hamperGrp.add(slat);
-      }
-      refs.garbageBagGroup.add(hamperGrp);
-    }
-  }
-
-  function buildClockFaceTexture(THREE) {
-    return makeTex(THREE, (ctx, w, h) => {
-      const cx = w / 2, cy = h / 2, r = w * 0.44;
-      // Rich brushed antique bronze backing
-      ctx.fillStyle = '#3a2210';
-      ctx.fillRect(0, 0, w, h);
-
-      // Outer brushed-brass bezel ring
-      const bezelGrad = ctx.createRadialGradient(cx, cy, r * 0.78, cx, cy, r * 1.08);
-      bezelGrad.addColorStop(0, '#fae4a2');
-      bezelGrad.addColorStop(0.62, '#c8963c');
-      bezelGrad.addColorStop(1, '#5e3810');
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 1.06, 0, Math.PI * 2);
-      ctx.fillStyle = bezelGrad;
-      ctx.fill();
-
-      // Warm Saigon enamel porcelain dial face
-      const faceGrad = ctx.createRadialGradient(cx, cy - r * 0.14, r * 0.08, cx, cy, r * 0.96);
-      faceGrad.addColorStop(0, '#fffdf6');
-      faceGrad.addColorStop(0.82, '#f9ebca');
-      faceGrad.addColorStop(1, '#dec082');
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.92, 0, Math.PI * 2);
-      ctx.fillStyle = faceGrad;
-      ctx.fill();
-
-      // Inner heritage chapter rings
-      ctx.strokeStyle = '#7c4512';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.84, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(124, 69, 18, 0.35)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.62, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // 12 bold antique-bronze hour indices
-      for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
-        const isCardinal = i % 3 === 0;
-        const rIn = r * (isCardinal ? 0.62 : 0.70);
-        const rOut = r * 0.82;
-        ctx.strokeStyle = isCardinal ? '#5c1f0e' : '#3a2a1e';
-        ctx.lineWidth = isCardinal ? 6.5 : 3.5;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(a) * rIn, cy + Math.sin(a) * rIn);
-        ctx.lineTo(cx + Math.cos(a) * rOut, cy + Math.sin(a) * rOut);
-        ctx.stroke();
-      }
-
-      // Iconic 10:10 wrought-iron heritage hands
-      ctx.strokeStyle = '#18100a';
-      ctx.lineCap = 'round';
-      ctx.lineWidth = 10;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx - r * 0.42, cy - r * 0.26);
-      ctx.stroke();
-      ctx.lineWidth = 7;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + r * 0.58, cy - r * 0.31);
-      ctx.stroke();
-
-      // Brushed brass center boss
-      ctx.beginPath();
-      ctx.arc(cx, cy, 9, 0, Math.PI * 2);
-      ctx.fillStyle = '#a86b18';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#fef0b8';
-      ctx.fill();
-    }, 256, 256);
-  }
-
-  function buildBenThanhFacadeTexture(THREE) {
-    return makeTex(THREE, (ctx, w, h) => {
-      // Saigon heritage cream limestone plaster wall
-      const wallGrad = ctx.createLinearGradient(0, 0, 0, h);
-      wallGrad.addColorStop(0, '#f3e4c6');
-      wallGrad.addColorStop(0.75, '#e8d0a3');
-      wallGrad.addColorStop(1, '#d3b27b');
-      ctx.fillStyle = wallGrad;
-      ctx.fillRect(0, 0, w, h);
-
-      // Subtle colonial ashlar masonry horizontal courses
-      ctx.strokeStyle = 'rgba(122, 68, 22, 0.14)';
-      ctx.lineWidth = 1.8;
-      for (let y = 18; y < h; y += 22) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-        ctx.stroke();
-      }
-
-      // Heritage base dado plinth band
-      ctx.fillStyle = '#c49b5c';
-      ctx.fillRect(0, h - 28, w, 28);
-      ctx.fillStyle = 'rgba(92, 46, 14, 0.35)';
-      ctx.fillRect(0, h - 28, w, 3);
-
-      // Central grand arched gateway bathed in warm bistro amber light
-      const archW = 116, archH = 120;
-      const ax = (w - archW) / 2;
-      const ay = h - archH;
-      ctx.fillStyle = '#2d1205';
-      ctx.beginPath();
-      ctx.moveTo(ax, h);
-      ctx.lineTo(ax, ay + archW / 2);
-      ctx.arc(w / 2, ay + archW / 2, archW / 2, Math.PI, 0);
-      ctx.lineTo(ax + archW, h);
-      ctx.closePath();
-      ctx.fill();
-
-      // Warm golden lantern glow radiating from inside market hall
-      const innerGlow = ctx.createRadialGradient(w / 2, h - 22, 8, w / 2, h - 46, 68);
-      innerGlow.addColorStop(0, 'rgba(255, 228, 128, 0.92)');
-      innerGlow.addColorStop(0.55, 'rgba(245, 162, 42, 0.45)');
-      innerGlow.addColorStop(1, 'rgba(45, 18, 5, 0)');
-      ctx.fillStyle = innerGlow;
-      ctx.fillRect(ax, ay, archW, archH);
-
-      // Sculpted limestone & antique-gold arch keystone trim
-      ctx.strokeStyle = '#a87222';
-      ctx.lineWidth = 6.5;
-      ctx.beginPath();
-      ctx.arc(w / 2, ay + archW / 2, archW / 2 + 2, Math.PI, 0);
-      ctx.stroke();
-
-      // Side arched colonial windows with warm glowing amber interiors & heritage jade shutters
-      [92, w - 92].forEach(wx => {
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(wx, h - 76, 26, Math.PI, 0);
-        ctx.lineTo(wx + 26, h - 28);
-        ctx.lineTo(wx - 26, h - 28);
-        ctx.closePath();
-        const wg = ctx.createRadialGradient(wx, h - 56, 4, wx, h - 56, 36);
-        wg.addColorStop(0, '#ffe49e');
-        wg.addColorStop(0.55, '#d98a2b');
-        wg.addColorStop(1, '#14442b');
-        ctx.fillStyle = wg;
-        ctx.fill();
-        ctx.strokeStyle = '#144c30';
-        ctx.lineWidth = 4;
-        ctx.stroke();
-        // Fine window muntin mullions
-        ctx.strokeStyle = 'rgba(24, 62, 40, 0.65)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(wx, h - 102); ctx.lineTo(wx, h - 28);
-        ctx.moveTo(wx - 24, h - 62); ctx.lineTo(wx + 24, h - 62);
-        ctx.stroke();
-        ctx.restore();
-      });
-
-      // Iconic "CHỢ BẾN THÀNH" sơn son thếp vàng (crimson lacquer & gold-leaf serif) signboard
-      drawRoundRect(ctx, w / 2 - 146, 10, 292, 46, 7);
-      const signGrad = ctx.createLinearGradient(0, 10, 0, 56);
-      signGrad.addColorStop(0, '#7c1215');
-      signGrad.addColorStop(1, '#4d0a0c');
-      ctx.fillStyle = signGrad;
-      ctx.fill();
-      ctx.strokeStyle = '#dfb559';
-      ctx.lineWidth = 4;
-      ctx.stroke();
-      ctx.fillStyle = '#fae6a8';
-      ctx.font = '700 24px Georgia, "Times New Roman", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      fitCanvasText(ctx, 'CHỢ BẾN THÀNH', w / 2, 34, 264);
-    }, 512, 192);
-  }
-
-  function buildRoofTileTexture(THREE) {
-    return makeTex(THREE, (ctx, w, h) => {
-      ctx.fillStyle = '#8f2b19';
-      ctx.fillRect(0, 0, w, h);
-      const rows = 8;
-      const cols = 10;
-      const rw = w / cols;
-      const rh = h / rows;
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const ox = (r % 2) * (rw * 0.5);
-          const x = (c * rw + ox) % w;
-          const y = r * rh;
-          ctx.fillStyle = (r + c) % 2 === 0 ? '#a83620' : '#892716';
-          ctx.beginPath();
-          ctx.arc(x + rw * 0.5, y + rh * 0.62, rw * 0.48, 0, Math.PI);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(42, 10, 4, 0.48)';
-          ctx.lineWidth = 2;
-          ctx.stroke();
-        }
-      }
-    }, 256, 256);
-  }
-
-  function buildKumquatBonsaiUrn(THREE, brassMat) {
-    const grp = new THREE.Group();
-    grp.userData.isDecorative = true;
-
-    // Blue-and-white Saigon porcelain ceramic urn via LatheGeometry
-    const urnTex = makeTex(THREE, (c, w, h) => {
-      c.fillStyle = '#f6f1e4';
-      c.fillRect(0, 0, w, h);
-      c.fillStyle = '#184b82';
-      c.fillRect(0, 10, w, 12);
-      c.fillRect(0, h - 18, w, 10);
-      for (let x = 8; x < w; x += 24) {
-        c.beginPath();
-        c.arc(x, h * 0.5, 7, 0, Math.PI * 2);
-        c.strokeStyle = '#1e5896';
-        c.lineWidth = 2.5;
-        c.stroke();
-      }
-    }, 128, 64);
-    const urnMat = new THREE.MeshStandardMaterial({ map: urnTex, roughness: 0.24, metalness: 0.08, envMapIntensity: 0.9 });
-    let urnGeo;
-    if (typeof THREE.LatheGeometry === 'function') {
-      const pts = [
-        new THREE.Vector2(0.14, 0.0),
-        new THREE.Vector2(0.22, 0.08),
-        new THREE.Vector2(0.27, 0.26),
-        new THREE.Vector2(0.21, 0.40),
-        new THREE.Vector2(0.25, 0.46),
-      ];
-      urnGeo = new THREE.LatheGeometry(pts, 16);
-    } else {
-      urnGeo = new THREE.CylinderGeometry(0.24, 0.16, 0.44, 14);
-    }
-    const urn = new THREE.Mesh(urnGeo, urnMat);
-    if (typeof THREE.LatheGeometry !== 'function') urn.position.y = 0.22;
-    urn.castShadow = true;
-    grp.add(urn);
-
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.022, 6, 16), brassMat);
-    rim.rotation.x = Math.PI / 2;
-    rim.position.y = 0.45;
-    grp.add(rim);
-
-    // Gnarled bonsai trunk + deep jade foliage crown + golden Tết kumquats
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x3b2212, roughness: 0.85 });
-    const leafMat = new THREE.MeshStandardMaterial({ color: 0x16532e, roughness: 0.68 });
-    const fruitMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      emissive: new THREE.Color(0xc26106),
-      emissiveIntensity: 0.35,
-      roughness: 0.32,
-    });
-
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.055, 0.34, 7), trunkMat);
-    trunk.position.y = 0.56;
-    grp.add(trunk);
-
-    const foliageOffsets = [
-      [0, 0.78, 0, 0.21],
-      [-0.14, 0.70, 0.07, 0.15],
-      [0.14, 0.72, -0.05, 0.15],
-      [0.02, 0.90, 0.02, 0.14],
-    ];
-    foliageOffsets.forEach(([fx, fy, fz, fr]) => {
-      const f = new THREE.Mesh(new THREE.SphereGeometry(fr, 10, 8), leafMat);
-      f.position.set(fx, fy, fz);
-      f.castShadow = true;
-      grp.add(f);
-    });
-
-    const fruitGeo = new THREE.SphereGeometry(0.038, 7, 6);
-    [[-0.16, 0.74, 0.14], [0.15, 0.78, 0.11], [0.02, 0.86, 0.17], [-0.05, 0.94, -0.06], [0.12, 0.66, -0.11]].forEach(([kx, ky, kz]) => {
-      const k = new THREE.Mesh(fruitGeo, fruitMat);
-      k.position.set(kx, ky, kz);
-      grp.add(k);
-    });
-
-    return grp;
-  }
-
-  function buildBenThanhClockTower(THREE, boardHeight, boardCenterZ) {
-    const group = new THREE.Group();
-    group.name = 'VdbBenThanhClockTower';
-    group.userData.isDecorative = true;
-
-    const creamMat = new THREE.MeshStandardMaterial({ color: 0xefe0c2, roughness: 0.62, metalness: 0.04 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0xb78842, roughness: 0.42, metalness: 0.28 });
-    const brassMat = new THREE.MeshStandardMaterial({
-      color: 0xe2b85c,
-      roughness: 0.19,
-      metalness: 0.92,
-      envMapIntensity: 1.35,
-    });
-    const roofTex = buildRoofTileTexture(THREE);
-    roofTex.wrapS = THREE.RepeatWrapping;
-    roofTex.wrapT = THREE.RepeatWrapping;
-    roofTex.repeat.set(2, 2);
-    const roofMat = new THREE.MeshStandardMaterial({ map: roofTex, color: 0xd96b52, roughness: 0.56, metalness: 0.08 });
-    const facadeTex = buildBenThanhFacadeTexture(THREE);
-    const facadeMat = new THREE.MeshStandardMaterial({ map: facadeTex, color: 0xf7ecd6, roughness: 0.58 });
-    const clockTex = buildClockFaceTexture(THREE);
-    const clockMat = new THREE.MeshStandardMaterial({
-      map: clockTex,
-      roughness: 0.34,
-      emissive: new THREE.Color(0xffd780),
-      emissiveMap: clockTex,
-      emissiveIntensity: 0.18,
-    });
-
-    // Stepped Saigon granite & brass-trimmed plinth
-    const plinth = new THREE.Mesh(new THREE.BoxGeometry(3.68, 0.16, 1.78), trimMat);
-    plinth.position.y = 0.08;
-    plinth.receiveShadow = true;
-    plinth.castShadow = true;
-    group.add(plinth);
-
-    const plinthBrass = new THREE.Mesh(new THREE.BoxGeometry(3.74, 0.035, 1.84), brassMat);
-    plinthBrass.position.y = 0.165;
-    group.add(plinthBrass);
-
-    // Main market hall horizontal body (front & back feature illuminated Ben Thanh facade)
-    const hallMats = [creamMat, creamMat, creamMat, creamMat, facadeMat, facadeMat];
-    const hall = new THREE.Mesh(new THREE.BoxGeometry(3.25, 0.96, 1.32), hallMats);
-    hall.position.y = 0.16 + 0.48;
-    hall.castShadow = true;
-    hall.receiveShadow = true;
-    group.add(hall);
-
-    // Side wing glazed terracotta pitched roofs flanking the central tower
-    [-1.08, 1.08].forEach(xOff => {
-      const wingRoof = new THREE.Mesh(new THREE.BoxGeometry(1.20, 0.22, 1.50), roofMat);
-      wingRoof.position.set(xOff, 1.18, 0);
-      wingRoof.castShadow = true;
-      group.add(wingRoof);
-
-      const ridge = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.08, 0.14), brassMat);
-      ridge.position.set(xOff, 1.31, 0);
-      group.add(ridge);
-    });
-
-    // Central clock tower lower & upper shaft
-    const towerLower = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.92, 1.16), creamMat);
-    towerLower.position.y = 1.56;
-    towerLower.castShadow = true;
-    group.add(towerLower);
-
-    // Decorative brushed-brass & stone cornice band between lower & belfry
-    const cornice = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.12, 1.32), trimMat);
-    cornice.position.y = 2.04;
-    cornice.castShadow = true;
-    group.add(cornice);
-    const corniceTrim = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.035, 1.36), brassMat);
-    corniceTrim.position.y = 2.11;
-    group.add(corniceTrim);
-
-    // Belfry cube with 4 crisp CanvasTexture clock faces (+X, -X, +Z, -Z)
-    const belfryMats = [clockMat, clockMat, trimMat, trimMat, clockMat, clockMat];
-    const belfry = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.92, 1.06), belfryMats);
-    belfry.position.y = 2.54;
-    belfry.castShadow = true;
-    group.add(belfry);
-
-    // 4 Physical 3D Brushed-Brass Clock Bezels framing each clock face
-    const bezelGeo = new THREE.TorusGeometry(0.40, 0.038, 10, 28);
-    [
-      { x: 0, z: 0.54, ry: 0 },
-      { x: 0, z: -0.54, ry: 0 },
-      { x: 0.54, z: 0, ry: Math.PI / 2 },
-      { x: -0.54, z: 0, ry: Math.PI / 2 },
-    ].forEach(b => {
-      const ring = new THREE.Mesh(bezelGeo, brassMat);
-      ring.position.set(b.x, 2.54, b.z);
-      ring.rotation.y = b.ry;
-      group.add(ring);
-    });
-
-    // Corner brushed-brass pilasters on belfry
-    const pilasterGeo = new THREE.BoxGeometry(0.11, 0.96, 0.11);
-    [[-0.52, -0.52], [0.52, -0.52], [-0.52, 0.52], [0.52, 0.52]].forEach(([px, pz]) => {
-      const p = new THREE.Mesh(pilasterGeo, trimMat);
-      p.position.set(px, 2.54, pz);
-      group.add(p);
-    });
-
-    // Upper eave rim & terraced glazed terracotta pyramidal roof
-    const topEave = new THREE.Mesh(new THREE.BoxGeometry(1.32, 0.10, 1.32), roofMat);
-    topEave.position.y = 3.04;
-    group.add(topEave);
-
-    const pyrRoof = new THREE.Mesh(new THREE.ConeGeometry(0.94, 0.68, 4), roofMat);
-    pyrRoof.rotation.y = Math.PI / 4;
-    pyrRoof.position.y = 3.42;
-    pyrRoof.castShadow = true;
-    group.add(pyrRoof);
-
-    // Brushed-brass finial lotus orb & spire
-    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), brassMat);
-    orb.position.y = 3.78;
-    group.add(orb);
-    const spire = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.28, 8), brassMat);
-    spire.position.y = 3.96;
-    group.add(spire);
-
-    // 4 Warm glowing Hội An silk lanterns with additive glow halo sprites
-    const lanternBodyGeo = new THREE.SphereGeometry(0.13, 10, 8);
-    const lanternCapGeo = new THREE.CylinderGeometry(0.07, 0.07, 0.05, 8);
-    const redLanternMat = new THREE.MeshStandardMaterial({
-      color: 0xdc2626,
-      emissive: new THREE.Color(0xff6b2b),
-      emissiveIntensity: 1.05,
-      roughness: 0.28,
-    });
-    const amberLanternMat = new THREE.MeshStandardMaterial({
-      color: 0xe69f1e,
-      emissive: new THREE.Color(0xffc74a),
-      emissiveIntensity: 1.0,
-      roughness: 0.28,
-    });
-    const glowSpriteMat = typeof THREE.SpriteMaterial === 'function'
-      ? new THREE.SpriteMaterial({
-        map: getLanternGlowTexture(THREE),
-        color: 0xffc966,
-        transparent: true,
-        opacity: 0.56,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-      : null;
-
-    const lanternCoords = [
-      [-1.52, 0.96, 0.72, redLanternMat],
-      [ 1.52, 0.96, 0.72, redLanternMat],
-      [-0.78, 1.05, 0.72, amberLanternMat],
-      [ 0.78, 1.05, 0.72, amberLanternMat],
-    ];
-    lanternCoords.forEach(([lx, ly, lz, lMat]) => {
-      const lGroup = new THREE.Group();
-      lGroup.position.set(lx, ly, lz);
-      const body = new THREE.Mesh(lanternBodyGeo, lMat);
-      body.scale.set(1.0, 1.25, 1.0);
-      const topC = new THREE.Mesh(lanternCapGeo, brassMat);
-      topC.position.y = 0.16;
-      const botC = new THREE.Mesh(lanternCapGeo, brassMat);
-      botC.position.y = -0.16;
-      lGroup.add(body, topC, botC);
-      if (glowSpriteMat && typeof THREE.Sprite === 'function') {
-        const halo = new THREE.Sprite(glowSpriteMat);
-        halo.scale.set(0.85, 0.85, 1);
-        lGroup.add(halo);
-      }
-      group.add(lGroup);
-    });
-
-    // 2 Miniature Blue-and-White Porcelain Kumquat Bonsai Urns flanking the grand portico
-    [-2.08, 2.08].forEach(ux => {
-      const urn = buildKumquatBonsaiUrn(THREE, brassMat);
-      urn.position.set(ux, 0, 0.45);
-      group.add(urn);
-    });
-
-    // Warm golden PointLight bathing The Island (no shadow map)
-    const warmLight = new THREE.PointLight(0xffb44c, 0.92, 14, 1.8);
-    warmLight.position.set(0, 2.35, 1.30);
-    warmLight.castShadow = false;
-    group.add(warmLight);
-    sceneState.clockPointLight = warmLight;
-
-    // Position cleanly at north center of The Island
-    group.position.set(0, boardHeight, boardCenterZ - 3.6);
-    return group;
-  }
-
-  function buildAwningStripeTexture(THREE, colorHex, stripeHex) {
-    return makeTex(THREE, (ctx, w, h) => {
-      const stripes = 8;
-      const sw = w / stripes;
-      for (let i = 0; i < stripes; i++) {
-        ctx.fillStyle = i % 2 === 0 ? colorHex : (stripeHex || '#faf1de');
-        ctx.fillRect(i * sw, 0, sw + 1, h);
-      }
-      // Fine woven linen shading + gentle canopy fold shadow
-      const grad = ctx.createLinearGradient(0, 0, 0, h);
-      grad.addColorStop(0, 'rgba(255,244,218,0.16)');
-      grad.addColorStop(0.76, 'rgba(0,0,0,0.08)');
-      grad.addColorStop(1, 'rgba(0,0,0,0.34)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      // Antique gold-leaf scalloped valance band at bottom
-      ctx.fillStyle = '#d8ae56';
-      ctx.fillRect(0, h - 13, w, 13);
-      ctx.fillStyle = '#4a2b0d';
-      ctx.fillRect(0, h - 15, w, 2);
-      for (let i = 0; i < stripes; i++) {
-        ctx.fillStyle = '#fae4a8';
-        ctx.beginPath();
-        ctx.arc(i * sw + sw * 0.5, h - 6, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }, 256, 128);
-  }
-
-  function buildStallSignTexture(THREE, title, colorHex) {
-    return makeTex(THREE, (ctx, w, h) => {
-      // Sơn son thếp vàng (lacquered dark mahogany + jewel accent + gold leaf serif)
-      const bg = ctx.createLinearGradient(0, 0, 0, h);
-      bg.addColorStop(0, '#231009');
-      bg.addColorStop(1, '#120805');
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
-      ctx.strokeStyle = colorHex;
-      ctx.lineWidth = 7;
-      ctx.strokeRect(4, 4, w - 8, h - 8);
-      ctx.strokeStyle = '#dfb559';
-      ctx.lineWidth = 2.4;
-      ctx.strokeRect(11, 11, w - 22, h - 22);
-      ctx.fillStyle = '#fae8b4';
-      ctx.font = '700 26px Georgia, "Times New Roman", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      fitCanvasText(ctx, title, w / 2, h / 2 + 1, w - 34);
-    }, 320, 72);
-  }
-
-  function buildMarketStalls(THREE, boardHeight, boardCenterZ) {
-    const stallsGroup = new THREE.Group();
-    stallsGroup.name = 'VdbMarketStalls';
-    stallsGroup.userData.isDecorative = true;
-
-    const woodMat = new THREE.MeshStandardMaterial({ color: 0x2e150a, roughness: 0.44, metalness: 0.12 });
-    const brassMat = new THREE.MeshStandardMaterial({
-      color: 0xdcb35c,
-      roughness: 0.22,
-      metalness: 0.90,
-      envMapIntensity: 1.3,
-    });
-    const postGeo = new THREE.CylinderGeometry(0.068, 0.084, 1.62, 8);
-    const collarGeo = new THREE.CylinderGeometry(0.11, 0.12, 0.10, 8);
-    const finialGeo = new THREE.SphereGeometry(0.095, 10, 8);
-    const lanternGeo = new THREE.SphereGeometry(0.115, 10, 8);
-    const stallGlowMat = typeof THREE.SpriteMaterial === 'function'
-      ? new THREE.SpriteMaterial({
-        map: getLanternGlowTexture(THREE),
-        color: 0xffc864,
-        transparent: true,
-        opacity: 0.44,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-      : null;
-
-    // 5 full outer-edge Indochine jewel-tone stalls with striped awnings, brass finials & silk lanterns
-    const fullStalls = [
-      { key: 'chop',      title: 'HÀNG THỊT',   colorHex: '#991b1b', colorNum: 0xb91c1c, x: -9.2, z: boardCenterZ - 9.72, w: 7.4, rotY: 0 },
-      { key: 'dairy',     title: 'HẢI SẢN',     colorHex: '#b47b16', colorNum: 0xd4941a, x: -0.4, z: boardCenterZ - 9.72, w: 7.1, rotY: 0 },
-      { key: 'mystery',   title: 'PHỐ GIA VỊ',  colorHex: '#6b21a8', colorNum: 0x7e22ce, x:  8.7, z: boardCenterZ - 9.72, w: 7.1, rotY: 0 },
-      { key: 'carbs',     title: 'GẠO & PHỞ',   colorHex: '#a84a12', colorNum: 0xc25918, x: -13.65, z: boardCenterZ - 0.1, w: 9.4, rotY: Math.PI / 2 },
-      { key: 'vegetable', title: 'RAU CỦ',      colorHex: '#15693d', colorNum: 0x168049, x:  13.65, z: boardCenterZ - 0.1, w: 9.4, rotY: -Math.PI / 2 },
-    ];
-
-    fullStalls.forEach(cfg => {
-      const g = new THREE.Group();
-      g.position.set(cfg.x, boardHeight, cfg.z);
-      g.rotation.y = cfg.rotY;
-
-      const halfW = cfg.w / 2;
-      // 3 turned dark-rosewood posts with brushed-brass base collars & top finial orbs
-      [-halfW + 0.18, 0, halfW - 0.18].forEach(px => {
-        const post = new THREE.Mesh(postGeo, woodMat);
-        post.position.set(px, 0.81, -0.05);
-        post.castShadow = true;
-        g.add(post);
-
-        const collar = new THREE.Mesh(collarGeo, brassMat);
-        collar.position.set(px, 0.05, -0.05);
-        g.add(collar);
-
-        const finial = new THREE.Mesh(finialGeo, brassMat);
-        finial.position.set(px, 1.69, -0.05);
-        g.add(finial);
-      });
-
-      // Top tie beam with antique-brass inlay strip
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(cfg.w, 0.11, 0.12), woodMat);
-      beam.position.set(0, 1.56, -0.05);
-      beam.castShadow = true;
-      g.add(beam);
-
-      // Compact tilted jewel-tone striped awning canopy extending slightly inward, clear of cards
-      const awningTex = buildAwningStripeTexture(THREE, cfg.colorHex, '#faf1de');
-      const awningMat = new THREE.MeshStandardMaterial({
-        map: awningTex,
-        roughness: 0.58,
-        side: THREE.DoubleSide,
-      });
-      const canopy = new THREE.Mesh(new THREE.BoxGeometry(cfg.w + 0.18, 0.06, 0.86), awningMat);
-      canopy.position.set(0, 1.58, 0.28);
-      canopy.rotation.x = 0.34;
-      canopy.castShadow = true;
-      g.add(canopy);
-
-      // Front sơn son thếp vàng sign crest above beam
-      const signTex = buildStallSignTexture(THREE, cfg.title, cfg.colorHex);
-      const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.38, metalness: 0.12 });
-      const signMesh = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.42, 0.08), [
-        woodMat, woodMat, brassMat, woodMat, signMat, signMat,
-      ]);
-      signMesh.position.set(0, 1.94, -0.04);
-      signMesh.castShadow = true;
-      g.add(signMesh);
-
-      // 2 glowing silk Vietnamese lanterns tucked under the awning corners
-      const lMat = new THREE.MeshStandardMaterial({
-        color: cfg.colorNum,
-        emissive: new THREE.Color(cfg.colorNum),
-        emissiveIntensity: 0.92,
-        roughness: 0.28,
-      });
-      [-halfW + 0.72, halfW - 0.72].forEach(lx => {
-        const orb = new THREE.Mesh(lanternGeo, lMat);
-        orb.scale.set(1.0, 1.25, 1.0);
-        orb.position.set(lx, 1.24, 0.36);
-        g.add(orb);
-        if (stallGlowMat && typeof THREE.Sprite === 'function') {
-          const halo = new THREE.Sprite(stallGlowMat);
-          halo.scale.set(0.68, 0.68, 1);
-          halo.position.set(lx, 1.24, 0.36);
-          g.add(halo);
-        }
-      });
-
-      stallsGroup.add(g);
-    });
-
-    // 6th market: `fruit` (South edge) — low open porcelain-cobalt corner lantern pillars + curb rail
-    // Keeps camera sightline & card raycasting 100% unobstructed from south view
-    const fruitGroup = new THREE.Group();
-    fruitGroup.position.set(-0.4, boardHeight, boardCenterZ + 9.72);
-    const fruitColorHex = '#0c5a8a';
-    const fruitColorNum = 0x0e6da6;
-    const fruitAwningTex = buildAwningStripeTexture(THREE, fruitColorHex, '#f6efe0');
-    const fruitAwningMat = new THREE.MeshStandardMaterial({ map: fruitAwningTex, roughness: 0.56, side: THREE.DoubleSide });
-    const fruitLanternMat = new THREE.MeshStandardMaterial({
-      color: fruitColorNum,
-      emissive: new THREE.Color(0x38bdf8),
-      emissiveIntensity: 0.92,
-      roughness: 0.28,
-    });
-    const warmLanternMat = new THREE.MeshStandardMaterial({
-      color: 0xe69f1e,
-      emissive: new THREE.Color(0xffc857),
-      emissiveIntensity: 0.94,
-      roughness: 0.28,
-    });
-
-    const fruitHalfW = 7.75;
-    [-fruitHalfW, fruitHalfW].forEach((px, idx) => {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.095, 1.38, 8), woodMat);
-      post.position.set(px, 0.69, 0);
-      post.castShadow = true;
-      fruitGroup.add(post);
-
-      const collar = new THREE.Mesh(collarGeo, brassMat);
-      collar.position.set(px, 0.05, 0);
-      fruitGroup.add(collar);
-
-      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.56, 0.34, 4), fruitAwningMat);
-      cap.rotation.y = Math.PI / 4;
-      cap.position.set(px, 1.50, 0);
-      cap.castShadow = true;
-      fruitGroup.add(cap);
-
-      const capFinial = new THREE.Mesh(finialGeo, brassMat);
-      capFinial.position.set(px, 1.70, 0);
-      fruitGroup.add(capFinial);
-
-      const lantern = new THREE.Mesh(lanternGeo, idx === 0 ? fruitLanternMat : warmLanternMat);
-      lantern.scale.set(1.0, 1.25, 1.0);
-      lantern.position.set(px + (idx === 0 ? 0.28 : -0.28), 1.15, 0);
-      fruitGroup.add(lantern);
-    });
-
-    const lowRail = new THREE.Mesh(new THREE.BoxGeometry(fruitHalfW * 2, 0.14, 0.14), woodMat);
-    lowRail.position.set(0, 0.12, 0.08);
-    fruitGroup.add(lowRail);
-
-    const fruitSignTex = buildStallSignTexture(THREE, 'HOA QUẢ MIỀN TÂY', fruitColorHex);
-    const fruitSignMat = new THREE.MeshStandardMaterial({ map: fruitSignTex, roughness: 0.38, metalness: 0.12 });
-    const fruitSign = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.36, 0.08), [
-      woodMat, woodMat, brassMat, woodMat, fruitSignMat, fruitSignMat,
-    ]);
-    fruitSign.position.set(0, 0.32, 0.14);
-    fruitSign.rotation.x = -0.35;
-    fruitGroup.add(fruitSign);
-
-    stallsGroup.add(fruitGroup);
-    return stallsGroup;
-  }
-
-  function buildSteamParticles(THREE, boardHeight, boardCenterZ) {
-    const count = 34;
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
-    const basePos = new Float32Array(count * 3);
-    const phases = new Float32Array(count);
-
-    const cGold = new THREE.Color(0xfde68a);
-    const cWarm = new THREE.Color(0xfffbeb);
-    const cAmber = new THREE.Color(0xfbbf24);
-
-    for (let i = 0; i < count; i++) {
-      const bx = (Math.random() - 0.5) * 9.8;
-      const by = boardHeight + 0.45 + Math.random() * 3.8;
-      const bz = boardCenterZ - 3.6 + (Math.random() - 0.5) * 6.0;
-      positions[i * 3] = bx;
-      positions[i * 3 + 1] = by;
-      positions[i * 3 + 2] = bz;
-      basePos[i * 3] = bx;
-      basePos[i * 3 + 1] = by;
-      basePos[i * 3 + 2] = bz;
-      phases[i] = Math.random() * Math.PI * 2;
-
-      const pick = i % 3 === 0 ? cGold : (i % 3 === 1 ? cWarm : cAmber);
-      colors[i * 3] = pick.r;
-      colors[i * 3 + 1] = pick.g;
-      colors[i * 3 + 2] = pick.b;
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-    const spriteTex = makeTex(THREE, (ctx, w, h) => {
-      const grad = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, w / 2);
-      grad.addColorStop(0, 'rgba(255,255,255,0.95)');
-      grad.addColorStop(0.45, 'rgba(254,240,138,0.52)');
-      grad.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-    }, 64, 64);
-
-    const mat = new THREE.PointsMaterial({
-      size: 0.46,
-      map: spriteTex,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.55,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-
-    const points = new THREE.Points(geo, mat);
-    points.name = 'VdbIslandSteamSparkles';
-    points.userData.isDecorative = true;
-    points.visible = !prefersReducedMotion();
-
-    sceneState.steamPoints = points;
-    sceneState.steamBasePos = basePos;
-    sceneState.steamPhase = phases;
-    return points;
-  }
-
-  function startAmbient3DLoop() {
-    if (sceneState.steamTimer) return;
-    const isCoarse = HAS_DOM && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-    const intervalMs = isCoarse ? 85 : 55; // lightweight ~12-18fps ambient particle updates
-
-    sceneState.steamTimer = setInterval(() => {
-      const ctx = sceneState.ctx;
-      if (!ctx || !sceneState.steamPoints) return;
-      if (HAS_DOM && document.visibilityState === 'hidden') return;
-
-      const reduced = prefersReducedMotion();
-      if (reduced) {
-        if (sceneState.steamPoints.visible) {
-          sceneState.steamPoints.visible = false;
-          if (ctx.requestRender) ctx.requestRender(1);
-        }
-        return;
-      }
-      if (!sceneState.steamPoints.visible) {
-        sceneState.steamPoints.visible = true;
-      }
-
-      const posAttr = sceneState.steamPoints.geometry.attributes.position;
-      const basePos = sceneState.steamBasePos;
-      const phases = sceneState.steamPhase;
-      const bh = typeof ctx.boardHeight === 'number' ? ctx.boardHeight : 0.35;
-      const t = performance.now() * 0.001;
-      const minY = bh + 0.45;
-      const maxY = bh + 4.45;
-
-      for (let i = 0; i < phases.length; i++) {
-        const y = posAttr.getY(i) + 0.024 + (i % 3) * 0.006;
-        const wrappedY = y > maxY ? minY : y;
-        const ph = phases[i];
-        const driftX = Math.sin(t * 0.85 + ph) * 0.24;
-        const driftZ = Math.cos(t * 0.7 + ph * 1.3) * 0.20;
-        posAttr.setXYZ(i, basePos[i * 3] + driftX, wrappedY, basePos[i * 3 + 2] + driftZ);
-      }
-      posAttr.needsUpdate = true;
-
-      // Subtle warm lantern breathing on Chợ Bến Thành PointLight
-      if (sceneState.clockPointLight) {
-        sceneState.clockPointLight.intensity = 0.92 + Math.sin(t * 2.1) * 0.09;
-      }
-
-      if (ctx.requestRender) ctx.requestRender(1);
-    }, intervalMs);
-  }
-
-  function loadChefPortrait(chefId) {
-    const cleanId = String(chefId || '').replace(/[^a-z0-9_-]/gi, '');
-    if (!cleanId || !HAS_DOM) return Promise.resolve(null);
-    if (sceneState.portraitCache.has(cleanId)) {
-      return sceneState.portraitCache.get(cleanId);
-    }
-    const p = new Promise(resolve => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => resolve(img.naturalWidth > 0 ? img : null);
-      img.onerror = () => resolve(null);
-      img.src = `./images/chefs/${cleanId}.webp`;
-    });
-    sceneState.portraitCache.set(cleanId, p);
-    return p;
-  }
-
-  function buildPortraitStandeeTexture(THREE, img, name, colorHex) {
-    return makeTex(THREE, (ctx, w, h) => {
-      // Fine Saigon porcelain-ivory heirloom plate
-      ctx.fillStyle = '#faf4e6';
-      drawRoundRect(ctx, 6, 6, w - 12, h - 12, 24);
-      ctx.fill();
-
-      // Portrait frame clipped neatly
-      const pad = 16;
-      const frameW = w - pad * 2;
-      const frameH = h - 86;
-      ctx.save();
-      drawRoundRect(ctx, pad, pad, frameW, frameH, 16);
-      ctx.clip();
-
-      // Cover-crop portrait preserving aspect ratio
-      const iw = img.naturalWidth || img.width || frameW;
-      const ih = img.naturalHeight || img.height || frameH;
-      const scale = Math.max(frameW / iw, frameH / ih);
-      const dw = iw * scale;
-      const dh = ih * scale;
-      const dx = pad + (frameW - dw) / 2;
-      const dy = pad + (frameH - dh) * 0.28;
-      ctx.drawImage(img, dx, dy, dw, dh);
-
-      // Subtle warm bottom vignette into nameplate
-      const vig = ctx.createLinearGradient(0, pad + frameH - 44, 0, pad + frameH);
-      vig.addColorStop(0, 'rgba(0,0,0,0)');
-      vig.addColorStop(1, 'rgba(15,10,8,0.52)');
-      ctx.fillStyle = vig;
-      ctx.fillRect(pad, pad + frameH - 44, frameW, 44);
-      ctx.restore();
-
-      // Lacquered team-color & antique-gold nameplate plaque
-      const ribY = h - 68;
-      drawRoundRect(ctx, 14, ribY, w - 28, 52, 11);
-      ctx.fillStyle = colorHex || '#9a5814';
-      ctx.fill();
-      ctx.strokeStyle = '#e5be6a';
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      ctx.fillStyle = '#fff9eb';
-      ctx.font = '700 23px Georgia, "Times New Roman", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      fitCanvasText(ctx, String(name || '').toUpperCase(), w / 2, ribY + 27, w - 48);
-
-      // Outer team lacquer border + double antique-gold hairline
-      drawRoundRect(ctx, 8, 8, w - 16, h - 16, 22);
-      ctx.strokeStyle = colorHex || '#b46918';
-      ctx.lineWidth = 9;
-      ctx.stroke();
-
-      drawRoundRect(ctx, 15, 15, w - 30, h - 30, 16);
-      ctx.strokeStyle = 'rgba(232, 194, 112, 0.85)';
-      ctx.lineWidth = 2.5;
-      ctx.stroke();
-    }, 256, 310);
-  }
-
-  function upgradeChefStandee(standee, chefId, name, emoji, colorHex) {
-    if (!standee) return;
-    const THREE = (sceneState.ctx && sceneState.ctx.THREE) || global.THREE;
-    if (!THREE) return;
-
-    const meta = CHEF_FALLBACK_META[chefId] || {};
-    const finalName = name || meta.name || chefId || 'Đầu Bếp';
-    const finalColor = colorHex || meta.colorHex || '#f59e0b';
-
-    // 1. Weighted Brushed-Brass & Lacquered-Ebony Heirloom Pedestal (once per standee)
-    if (!standee.userData._aaaRingBase) {
-      standee.userData._aaaRingBase = true;
-      const brassMat = new THREE.MeshStandardMaterial({
-        color: 0xe2b85c,
-        metalness: 0.90,
-        roughness: 0.20,
-        envMapIntensity: 1.32,
-      });
-      const teamColorNum = new THREE.Color(finalColor);
-      const teamTrimMat = new THREE.MeshStandardMaterial({
-        color: teamColorNum,
-        metalness: 0.42,
-        roughness: 0.28,
-        envMapIntensity: 0.95,
-      });
-
-      // Upgrade base cylinder material to rich glossy lacquered team enamel
-      const baseCyl = standee.children[0];
-      if (baseCyl && baseCyl.isMesh && baseCyl.geometry && baseCyl.geometry.type === 'CylinderGeometry') {
-        baseCyl.material = new THREE.MeshStandardMaterial({
-          color: teamColorNum.clone().multiplyScalar(0.55),
-          metalness: 0.36,
-          roughness: 0.24,
-          envMapIntensity: 1.0,
-        });
-      }
-
-      const topRing = new THREE.Mesh(new THREE.TorusGeometry(0.88, 0.058, 10, 28), brassMat);
-      topRing.rotation.x = Math.PI / 2;
-      topRing.position.y = 0.30;
-      standee.add(topRing);
-
-      const botRing = new THREE.Mesh(new THREE.TorusGeometry(0.98, 0.052, 10, 28), brassMat);
-      botRing.rotation.x = Math.PI / 2;
-      botRing.position.y = 0.048;
-      standee.add(botRing);
-
-      // Weighted brass clamp saddle at base of heirloom plate
-      const clampBar = new THREE.Mesh(new THREE.BoxGeometry(1.38, 0.14, 0.24), teamTrimMat);
-      clampBar.position.y = 0.34;
-      standee.add(clampBar);
-      const clampTrim = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.04, 0.27), brassMat);
-      clampTrim.position.y = 0.41;
-      standee.add(clampTrim);
-
-      if (sceneState.ctx && sceneState.ctx.requestRender) {
-        sceneState.ctx.requestRender(2);
-      }
-    }
-
-    // 2. Asynchronously upgrade the acrylic standee plate with chef portrait WebP
-    if (!chefId || standee.userData._aaaPortraitChef === chefId) return;
-    standee.userData._aaaPortraitChef = chefId;
-
-    loadChefPortrait(chefId).then(img => {
-      if (!img || standee.userData._aaaPortraitChef !== chefId) return;
-      const plate = standee.children.find(ch =>
-        ch && ch.isMesh && ch.geometry && ch.geometry.type === 'BoxGeometry'
-        && ch.position && ch.position.y > 0.8
-      );
-      if (!plate) return;
-
-      const tex = buildPortraitStandeeTexture(THREE, img, finalName, finalColor);
-      const edgeMat = new THREE.MeshStandardMaterial({
-        color: 0xdcb35c,
-        metalness: 0.82,
-        roughness: 0.24,
-        envMapIntensity: 1.15,
-      });
-      const faceMat = new THREE.MeshStandardMaterial({
-        map: tex,
-        roughness: 0.28,
-        metalness: 0.06,
-      });
-
-      if (plate.material && !Array.isArray(plate.material) && plate.material.map) {
-        try { plate.material.map.dispose(); } catch (_) {}
-      }
-      plate.material = [edgeMat, edgeMat, edgeMat, edgeMat, faceMat, faceMat];
-      plate.material.needsUpdate = true;
-      standee.userData._aaaPortraitLoaded = true;
-
-      if (sceneState.ctx && sceneState.ctx.requestRender) {
-        sceneState.ctx.requestRender(3);
-      }
-    });
-  }
-
-  // ------------------------------------------
-  // 3B. HYBRID AAA TABLETOP STAGE (ZONES, BADGES, TOOLTIP, TILT & STAGE CAMERA)
-  // ------------------------------------------
-  function getMarketZoneSpecs(boardHeight, boardCenterZ) {
-    return {
-      fruit: {
-        key: 'fruit', emoji: '🍉', name: 'Chợ Hoa Quả Miền Tây', short: 'Hoa Quả', cost: 100, color: 0x0284c7,
-        cx: -0.4, cz: boardCenterZ + 8.1, w: 13.0, d: 2.55, h: 2.0,
-        bx: -0.4, by: boardHeight + 1.55, bz: boardCenterZ + 8.1,
-      },
-      vegetable: {
-        key: 'vegetable', emoji: '🥗', name: 'Chợ Rau Củ Đà Lạt', short: 'Rau Củ', cost: 100, color: 0x16a34a,
-        cx: 12.1, cz: boardCenterZ - 0.1, w: 2.45, d: 10.6, h: 2.2,
-        bx: 12.1, by: boardHeight + 2.15, bz: boardCenterZ - 0.1,
-      },
-      carbs: {
-        key: 'carbs', emoji: '🌾', name: 'Chợ Gạo & Bánh Phở', short: 'Gạo & Phở', cost: 100, color: 0xd97706,
-        cx: -12.1, cz: boardCenterZ - 0.1, w: 2.45, d: 10.6, h: 2.2,
-        bx: -12.1, by: boardHeight + 2.15, bz: boardCenterZ - 0.1,
-      },
-      chop: {
-        key: 'chop', emoji: '🥩', name: 'Lò Mổ & Hàng Thịt Tươi', short: 'Hàng Thịt', cost: 200, color: 0xdc2626,
-        cx: -9.2, cz: boardCenterZ - 8.1, w: 7.9, d: 2.55, h: 2.3,
-        bx: -9.2, by: boardHeight + 1.55, bz: boardCenterZ - 7.6,
-      },
-      dairy: {
-        key: 'dairy', emoji: '🦐', name: 'Vựa Hải Sản Vũng Tàu', short: 'Hải Sản', cost: 200, color: 0xeab308,
-        cx: -0.4, cz: boardCenterZ - 8.1, w: 7.7, d: 2.55, h: 2.3,
-        bx: -0.4, by: boardHeight + 1.55, bz: boardCenterZ - 7.6,
-      },
-      mystery: {
-        key: 'mystery', emoji: '🌿', name: 'Phố Gia Vị Huyền Bí', short: 'Gia Vị', cost: 300, color: 0x9333ea,
-        cx: 8.7, cz: boardCenterZ - 8.1, w: 7.7, d: 2.55, h: 2.3,
-        bx: 8.7, by: boardHeight + 1.55, bz: boardCenterZ - 7.6,
-      },
-      island: {
-        key: 'island', emoji: '🏮', name: 'Chợ Bến Thành (Đảo Trung Tâm)', short: 'Chợ Bến Thành', cost: 0, color: 0x0d9488,
-        cx: 0, cz: boardCenterZ, w: 12.6, d: 9.0, h: 1.4,
-        bx: 0, by: boardHeight + 4.35, bz: boardCenterZ - 3.6,
-        towerHit: { x: 0, y: boardHeight + 2.1, z: boardCenterZ - 3.6, w: 3.9, h: 4.2, d: 2.2 },
-      },
-    };
-  }
-
-  function ensureStageOverlayDOM() {
-    if (!HAS_DOM || !document.body) return;
-    if (!sceneState.stageStylesInjected) {
-      sceneState.stageStylesInjected = true;
-      const st = document.createElement('style');
-      st.id = 'vdb-aaa-stage-styles';
-      st.textContent = `
-        #vdb-3d-badges-layer {
-          position: fixed;
-          inset: 0;
-          z-index: 8;
-          pointer-events: none;
-          overflow: hidden;
-        }
-        .vdb-3d-badge {
-          position: absolute;
-          left: 0;
-          top: 0;
-          transform: translate(-50%, -100%);
-          display: none;
-          align-items: center;
-          gap: 4px;
-          padding: 3px 9px;
-          border-radius: 999px;
-          font: 800 11px/1.15 system-ui, -apple-system, sans-serif;
-          letter-spacing: 0.02em;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          pointer-events: none;
-          box-shadow: 0 8px 20px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 236, 186, 0.16);
-          will-change: transform;
-        }
-        .vdb-3d-badge.is-need {
-          background: linear-gradient(135deg, rgba(138, 66, 12, 0.95), rgba(92, 40, 8, 0.95));
-          color: #fae6a8;
-          border: 1.5px solid #e0b861;
-          animation: vdbBadgePulse 1.8s ease-in-out infinite;
-        }
-        .vdb-3d-badge.is-selected {
-          background: linear-gradient(135deg, #e7be67, #c28e33);
-          color: #160d06;
-          border: 1.5px solid #fdf0c4;
-          box-shadow: 0 0 18px rgba(226, 184, 92, 0.65), 0 6px 16px rgba(0, 0, 0, 0.65);
-        }
-        .vdb-3d-badge.is-active {
-          background: linear-gradient(135deg, rgba(8, 52, 44, 0.96), rgba(6, 36, 32, 0.96));
-          color: #f8e6b4;
-          border: 1.5px solid #d8ae56;
-          font-family: Georgia, "Times New Roman", serif;
-          box-shadow: 0 0 16px rgba(216, 174, 86, 0.35), 0 6px 18px rgba(0, 0, 0, 0.72);
-        }
-        .vdb-3d-badge.is-closed {
-          background: rgba(120, 18, 20, 0.96);
-          color: #fee2e2;
-          border: 1.5px solid #e08282;
-          padding: 5px 14px;
-          font-size: 12px;
-        }
-        /* Indochine Collector's Edition Clickable 3D Market Plaques (Phase 1 — Desktop & Mobile) */
-        .vdb-3d-market-pill {
-          position: absolute;
-          left: 0;
-          top: 0;
-          display: none;
-          align-items: center;
-          gap: 5px;
-          padding: 5px 10px;
-          border-radius: 999px;
-          border: 1.5px solid var(--pill-accent, rgba(218, 178, 102, 0.65));
-          background: linear-gradient(180deg, rgba(22, 14, 10, 0.94), rgba(12, 8, 6, 0.95));
-          color: #f8f0df;
-          font: 700 11.5px/1.15 system-ui, -apple-system, sans-serif;
-          white-space: nowrap;
-          pointer-events: auto;
-          cursor: pointer;
-          box-shadow: 0 8px 20px rgba(0, 0, 0, 0.74), inset 0 1px 0 rgba(255, 232, 180, 0.14);
-          transition: filter 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
-          will-change: transform;
-        }
-        .vdb-3d-market-pill .vdb-mp-label {
-          font-family: Georgia, "Times New Roman", serif;
-          font-weight: 700;
-          letter-spacing: 0.01em;
-        }
-        .vdb-3d-market-pill:hover {
-          filter: brightness(1.14);
-          border-color: #f3d589;
-          box-shadow: 0 0 18px rgba(226, 184, 92, 0.48), 0 8px 22px rgba(0, 0, 0, 0.78);
-        }
-        .vdb-3d-market-pill.is-selected {
-          background: linear-gradient(135deg, #ecc46e, #c48e32);
-          color: #160c05;
-          border-color: #fff3cb;
-          box-shadow: 0 0 22px rgba(232, 188, 96, 0.75), 0 8px 20px rgba(0, 0, 0, 0.7);
-        }
-        .vdb-3d-market-pill .vdb-mp-cost {
-          font-weight: 800;
-          opacity: 0.88;
-          font-size: 10.5px;
-          font-variant-numeric: tabular-nums;
-        }
-        .vdb-3d-market-pill .vdb-mp-need {
-          padding: 1px 6px;
-          border-radius: 999px;
-          background: rgba(216, 168, 72, 0.24);
-          border: 1px solid rgba(238, 200, 114, 0.72);
-          color: #fae6a8;
-          font-weight: 900;
-          font-size: 10.5px;
-        }
-        .vdb-3d-market-pill.is-selected .vdb-mp-need {
-          background: rgba(22, 12, 6, 0.86);
-          color: #f8df94;
-          border-color: rgba(22, 12, 6, 0.6);
-        }
-        /* Indochine Collector's Edition Phase 2 Card & Shelf Plaques (Desktop & Mobile) */
-        .vdb-3d-card-pill {
-          position: absolute;
-          left: 0;
-          top: 0;
-          display: none;
-          flex-direction: column;
-          align-items: center;
-          gap: 3px;
-          min-width: 118px;
-          max-width: 162px;
-          padding: 6px 8px;
-          border-radius: 12px;
-          border: 1.5px solid rgba(218, 178, 102, 0.62);
-          background: linear-gradient(180deg, rgba(22, 14, 10, 0.95), rgba(11, 7, 5, 0.96));
-          color: #faf4e6;
-          font: 700 11px/1.2 system-ui, -apple-system, sans-serif;
-          text-align: center;
-          pointer-events: auto;
-          cursor: pointer;
-          box-shadow: 0 10px 26px rgba(0, 0, 0, 0.76), inset 0 1px 0 rgba(255, 232, 180, 0.14);
-          transition: filter 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
-          will-change: transform;
-        }
-        .vdb-3d-card-pill:hover:not(:disabled) {
-          filter: brightness(1.12);
-          border-color: #f3d589;
-          box-shadow: 0 0 18px rgba(226, 184, 92, 0.48), 0 10px 24px rgba(0, 0, 0, 0.78);
-        }
-        .vdb-3d-card-pill:disabled {
-          opacity: 0.62;
-          cursor: default;
-        }
-        .vdb-3d-card-pill.is-needed {
-          border-color: #f3d589;
-          box-shadow: 0 0 18px rgba(232, 192, 98, 0.44), 0 10px 24px rgba(0, 0, 0, 0.75);
-        }
-        .vdb-3d-card-pill.is-claimed {
-          border-style: dashed;
-          border-color: #e8924f;
-        }
-        .vdb-3d-card-pill.is-owned {
-          border-color: #5eead4;
-          background: linear-gradient(180deg, rgba(8, 48, 38, 0.95), rgba(5, 30, 24, 0.96));
-          opacity: 0.94;
-        }
-        .vdb-3d-card-pill.is-shelf {
-          border-color: #a5b4fc;
-          background: linear-gradient(180deg, rgba(26, 20, 56, 0.95), rgba(14, 11, 34, 0.96));
-        }
-        .vdb-3d-card-pill .vdb-cp-name {
-          font-family: Georgia, "Times New Roman", serif;
-          font-weight: 700;
-          font-size: 11px;
-          color: #f9ebd0;
-          max-width: 146px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-        .vdb-3d-card-pill .vdb-cp-meta {
-          font-size: 10px;
-          font-weight: 700;
-          color: #f3d589;
-          max-width: 146px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-        .vdb-3d-card-pill .vdb-cp-owner {
-          font-size: 10px;
-          color: #d6c7b4;
-          max-width: 146px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-        .vdb-3d-card-pill .vdb-cp-cta {
-          width: 100%;
-          padding: 3px 7px;
-          border-radius: 7px;
-          font-weight: 900;
-          font-size: 11px;
-          line-height: 1.2;
-          background: linear-gradient(135deg, #e7be67, #c28e33);
-          color: #160c05;
-          font-variant-numeric: tabular-nums;
-        }
-        .vdb-3d-card-pill.is-claimed .vdb-cp-cta {
-          background: rgba(217, 100, 32, 0.25);
-          border: 1px dashed #f09b52;
-          color: #fde0c2;
-        }
-        .vdb-3d-card-pill.is-owned .vdb-cp-cta {
-          background: rgba(20, 184, 166, 0.24);
-          color: #7bf1dc;
-        }
-        .vdb-3d-card-pill.is-empty .vdb-cp-cta,
-        .vdb-3d-card-pill.is-sold .vdb-cp-cta {
-          background: rgba(68, 58, 52, 0.6);
-          color: #b4a89e;
-        }
-        .vdb-3d-card-pill.is-shelf .vdb-cp-cta {
-          background: linear-gradient(135deg, #7c83f4, #4f46e5);
-          color: #eef2ff;
-        }
-        /* Indochine Phase 2 Island Service Plaques */
-        .vdb-3d-island-group {
-          position: absolute;
-          left: 0;
-          top: 0;
-          display: none;
-          align-items: center;
-          gap: 4px;
-          pointer-events: auto;
-          will-change: transform;
-        }
-        .vdb-3d-island-btn {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          padding: 6px 11px;
-          border-radius: 999px;
-          border: 1.5px solid var(--isl-border, rgba(218, 178, 102, 0.72));
-          background: var(--isl-bg, rgba(16, 11, 8, 0.94));
-          color: #faf2df;
-          font: 800 11.5px/1.15 system-ui, -apple-system, sans-serif;
-          white-space: nowrap;
-          cursor: pointer;
-          box-shadow: 0 8px 22px rgba(0, 0, 0, 0.76), inset 0 1px 0 rgba(255, 234, 184, 0.14);
-          transition: filter 0.14s ease, border-color 0.14s ease;
-        }
-        .vdb-3d-island-btn:hover:not(:disabled) {
-          filter: brightness(1.15);
-          border-color: #f3d589;
-        }
-        .vdb-3d-island-btn:disabled {
-          opacity: 0.48;
-          cursor: not-allowed;
-        }
-        .vdb-3d-island-btn.is-secondary {
-          padding: 6px 9px;
-          background: rgba(128, 22, 22, 0.94);
-          border-color: #f2a0a0;
-          color: #fee2e2;
-        }
-        @keyframes vdbBadgePulse {
-          0%, 100% { filter: brightness(1); }
-          50%      { filter: brightness(1.22); }
-        }
-        #vdb-3d-tooltip {
-          position: fixed;
-          left: 0;
-          top: 0;
-          z-index: 45;
-          pointer-events: none;
-          display: none;
-          max-width: 270px;
-          padding: 8px 11px;
-          border-radius: 12px;
-          background: linear-gradient(180deg, rgba(20, 12, 9, 0.96), rgba(10, 7, 5, 0.97));
-          border: 1.5px solid rgba(218, 178, 102, 0.78);
-          box-shadow: 0 14px 34px rgba(0, 0, 0, 0.78), 0 0 16px rgba(216, 174, 86, 0.20), inset 0 1px 0 rgba(255, 232, 180, 0.14);
-          color: #f5efe3;
-          font: 600 12px/1.35 system-ui, -apple-system, sans-serif;
-        }
-        #vdb-3d-tooltip .vdb-tt-title {
-          font-family: Georgia, "Times New Roman", serif;
-          font-weight: 700;
-          font-size: 13.5px;
-          color: #f5da94;
-          margin-bottom: 2px;
-        }
-        #vdb-3d-tooltip .vdb-tt-sub {
-          font-size: 11px;
-          color: #d6c7b4;
-        }
-        #vdb-3d-tooltip .vdb-tt-hint {
-          margin-top: 4px;
-          padding: 2px 7px;
-          border-radius: 6px;
-          background: rgba(216, 174, 86, 0.22);
-          border: 1px solid rgba(226, 186, 104, 0.58);
-          color: #fae6a8;
-          font-weight: 800;
-          font-size: 11px;
-          display: none;
-        }
-        @media (min-width: 768px) and (max-width: 1023px) {
-          .vdb-3d-market-pill {
-            padding: 4px 8px;
-            font-size: 10.5px;
-            gap: 4px;
-          }
-          .vdb-3d-market-pill .vdb-mp-cost,
-          .vdb-3d-market-pill .vdb-mp-need {
-            font-size: 9.5px;
-          }
-          .vdb-3d-card-pill {
-            min-width: 96px;
-            max-width: 132px;
-            padding: 5px 6px;
-            font-size: 10px;
-          }
-          .vdb-3d-card-pill .vdb-cp-name {
-            font-size: 10px;
-            max-width: 118px;
-          }
-          .vdb-3d-card-pill .vdb-cp-meta,
-          .vdb-3d-card-pill .vdb-cp-owner {
-            font-size: 9.5px;
-            max-width: 118px;
-          }
-          .vdb-3d-card-pill .vdb-cp-cta {
-            font-size: 10px;
-            padding: 2px 5px;
-          }
-          .vdb-3d-island-btn {
-            padding: 5px 8px;
-            font-size: 10.5px;
-          }
-        }
-        @media (max-width: 767px) {
-          .vdb-3d-badge { font-size: 10.5px; padding: 3px 9px; max-width: calc(100vw - 16px); }
-          .vdb-3d-market-pill {
-            padding: 4px 7px;
-            min-height: 30px;
-            font-size: 10.5px;
-            gap: 3.5px;
-          }
-          .vdb-3d-market-pill .vdb-mp-cost,
-          .vdb-3d-market-pill .vdb-mp-need {
-            font-size: 9.5px;
-          }
-          .vdb-3d-card-pill {
-            width: 152px;
-            min-width: 132px;
-            max-width: 164px;
-            padding: 5px 7px;
-            gap: 2.5px;
-            font-size: 10.5px;
-            border-radius: 10px;
-          }
-          .vdb-3d-card-pill .vdb-cp-name {
-            font-size: 10.5px;
-            max-width: 138px;
-          }
-          .vdb-3d-card-pill .vdb-cp-meta,
-          .vdb-3d-card-pill .vdb-cp-owner {
-            font-size: 9.5px;
-            max-width: 138px;
-          }
-          .vdb-3d-card-pill .vdb-cp-cta {
-            font-size: 10.5px;
-            padding: 3px 6px;
-          }
-          .vdb-3d-island-btn {
-            padding: 5px 8.5px;
-            min-height: 30px;
-            font-size: 10.5px;
-            gap: 4px;
-          }
-          .vdb-3d-island-btn.is-secondary {
-            padding: 5px 7px;
-          }
-        }
-        @media (max-width: 359px) {
-          .vdb-3d-market-pill {
-            padding: 3.5px 6px;
-            min-height: 28px;
-            font-size: 9.5px;
-            gap: 2.5px;
-          }
-          .vdb-3d-market-pill .vdb-mp-cost,
-          .vdb-3d-market-pill .vdb-mp-need {
-            font-size: 8.8px;
-          }
-          .vdb-3d-card-pill {
-            width: 136px;
-            min-width: 124px;
-            max-width: 146px;
-            padding: 4px 5.5px;
-            font-size: 9.8px;
-          }
-          .vdb-3d-card-pill .vdb-cp-name,
-          .vdb-3d-card-pill .vdb-cp-meta,
-          .vdb-3d-card-pill .vdb-cp-owner {
-            max-width: 124px;
-            font-size: 9.5px;
-          }
-          .vdb-3d-card-pill .vdb-cp-cta {
-            font-size: 9.8px;
-            padding: 2.5px 5px;
-          }
-          .vdb-3d-island-btn {
-            padding: 4px 6.5px;
-            min-height: 28px;
-            font-size: 9.6px;
-          }
-        }
-        @media (prefers-reduced-motion: reduce) {
-          .vdb-3d-badge.is-need { animation: none; }
-        }
-      `;
-      document.head.appendChild(st);
-    }
-
-    if (!sceneState.badgesLayer || !sceneState.badgesLayer.isConnected) {
-      let layer = document.getElementById('vdb-3d-badges-layer');
-      if (!layer) {
-        layer = document.createElement('div');
-        layer.id = 'vdb-3d-badges-layer';
-        layer.setAttribute('aria-hidden', 'true');
-        document.body.appendChild(layer);
-      }
-      sceneState.badgesLayer = layer;
-    }
-
-    if (!sceneState.tooltipEl || !sceneState.tooltipEl.isConnected) {
-      let tt = document.getElementById('vdb-3d-tooltip');
-      if (!tt) {
-        tt = document.createElement('div');
-        tt.id = 'vdb-3d-tooltip';
-        tt.setAttribute('aria-hidden', 'true');
-        const titleEl = document.createElement('div');
-        titleEl.className = 'vdb-tt-title';
-        const subEl = document.createElement('div');
-        subEl.className = 'vdb-tt-sub';
-        const hintEl = document.createElement('div');
-        hintEl.className = 'vdb-tt-hint';
-        tt.append(titleEl, subEl, hintEl);
-        document.body.appendChild(tt);
-        sceneState.tooltipTitleEl = titleEl;
-        sceneState.tooltipSubEl = subEl;
-        sceneState.tooltipHintEl = hintEl;
-      } else {
-        sceneState.tooltipTitleEl = tt.querySelector('.vdb-tt-title');
-        sceneState.tooltipSubEl = tt.querySelector('.vdb-tt-sub');
-        sceneState.tooltipHintEl = tt.querySelector('.vdb-tt-hint');
-      }
-      sceneState.tooltipEl = tt;
-    }
-  }
-
-  function showTooltip(clientX, clientY, title, sub, hint) {
-    ensureStageOverlayDOM();
-    const tt = sceneState.tooltipEl;
-    if (!tt) return;
-    if (sceneState.tooltipTitleEl) sceneState.tooltipTitleEl.textContent = String(title || '');
-    if (sceneState.tooltipSubEl) sceneState.tooltipSubEl.textContent = String(sub || '');
-    if (sceneState.tooltipHintEl) {
-      if (hint) {
-        sceneState.tooltipHintEl.textContent = String(hint);
-        sceneState.tooltipHintEl.style.display = 'inline-block';
-      } else {
-        sceneState.tooltipHintEl.textContent = '';
-        sceneState.tooltipHintEl.style.display = 'none';
-      }
-    }
-    tt.style.display = 'block';
-
-    const vw = HAS_DOM ? window.innerWidth : 1280;
-    const vh = HAS_DOM ? window.innerHeight : 800;
-    const rect = tt.getBoundingClientRect();
-    const tw = rect.width || 220;
-    const th = rect.height || 64;
-    let x = clientX + 16;
-    let y = clientY - th - 12;
-    if (x + tw > vw - 12) x = clientX - tw - 16;
-    if (x < 10) x = 10;
-    if (y < 10) y = clientY + 18;
-    if (y + th > vh - 10) y = Math.max(10, vh - th - 10);
-    tt.style.left = Math.round(x) + 'px';
-    tt.style.top = Math.round(y) + 'px';
-  }
-
-  function hideTooltip() {
-    if (sceneState.tooltipEl) sceneState.tooltipEl.style.display = 'none';
-  }
-
-  function getPhaseSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.getPhase === 'function') {
-      try {
-        const p = Number(ic.getPhase());
-        if (p === 1 || p === 2 || p === 3) return p;
-      } catch (_) {}
-    }
-    return 1;
-  }
-
-  function getSelectedDestSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.getSelectedDest === 'function') {
-      try { return ic.getSelectedDest() || null; } catch (_) {}
-    }
-    return null;
-  }
-
-  function getCurrentLocationSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.getCurrentLocation === 'function') {
-      try { return ic.getCurrentLocation() || null; } catch (_) {}
-    }
-    return null;
-  }
-
-  function isModalOpenSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.isModalOpen === 'function') {
-      try { if (ic.isModalOpen()) return true; } catch (_) {}
-    }
-    if (!HAS_DOM) return false;
-    try {
-      if (document.querySelector('dialog[open]')) return true;
-      const lobby = document.getElementById('hpvn-lobby');
-      if (lobby && lobby.style.display && lobby.style.display !== 'none') return true;
-    } catch (_) {}
     return false;
   }
 
-  function getRawNeedsSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.getMarketNeeds === 'function') {
-      try { return ic.getMarketNeeds() || {}; } catch (_) {}
+  function nearestRingIdx(x, y) {
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < ROUNDABOUT_RING.length; i++) {
+      const d = Math.hypot(ROUNDABOUT_RING[i][0] - x, ROUNDABOUT_RING[i][1] - y);
+      if (d < bestD) { bestD = d; best = i; }
     }
-    return {};
+    return best;
   }
 
-  function normalizeMarketNeed(rawNeeds, key) {
-    if (!rawNeeds || !key) return { count: 0, recipes: [], byCard: {} };
-    const entry = rawNeeds[key];
-    if (!entry) return { count: 0, recipes: [], byCard: {} };
-    if (typeof entry === 'number') {
-      return { count: Math.max(0, Math.round(entry)), recipes: [], byCard: {} };
+  function computeStreetPath(x1, y1, x2, y2) {
+    const [tx, ty] = pushOutOfTower(x2, y2);
+    if (!segmentHitsTower(x1, y1, tx, ty)) {
+      return [[tx, ty]];
     }
-    if (Array.isArray(entry)) {
-      return { count: entry.length, recipes: entry.map(String), byCard: {} };
+    const iStart = nearestRingIdx(x1, y1);
+    const iEnd = nearestRingIdx(tx, ty);
+    const n = ROUNDABOUT_RING.length;
+    const cwSteps = (iEnd - iStart + n) % n;
+    const ccwSteps = (iStart - iEnd + n) % n;
+    const dir = cwSteps <= ccwSteps ? 1 : -1;
+    const steps = Math.min(cwSteps, ccwSteps);
+    const pts = [];
+    for (let s = 0; s <= steps; s++) {
+      const node = ROUNDABOUT_RING[(iStart + dir * s + n * 2) % n];
+      pts.push([node[0], node[1]]);
     }
-    if (typeof entry === 'object') {
-      const recipes = Array.isArray(entry.recipes) ? entry.recipes.map(String) : [];
-      const byCard = entry.byCard || entry.cardRecipes || entry.cards || entry.items || {};
-      const count = typeof entry.count === 'number'
-        ? Math.max(0, Math.round(entry.count))
-        : (recipes.length || Object.keys(byCard).length);
-      return { count, recipes, byCard };
-    }
-    return { count: 0, recipes: [], byCard: {} };
+    pts.push([tx, ty]);
+    return pts;
   }
 
-  function getCardRecipeHintText(cardName, marketKey) {
-    if (!cardName) return '';
-    const rawNeeds = getRawNeedsSafe();
-    const norm = normalizeMarketNeed(rawNeeds, marketKey);
-    const hit = norm.byCard && norm.byCard[cardName];
-    if (hit) {
-      const list = Array.isArray(hit) ? hit : [hit];
-      const names = list.filter(Boolean).map(String);
-      if (names.length) return `🎯 Cần cho ${names.slice(0, 2).join(', ')}`;
+  function chefSpriteSrc(chef) {
+    const raw = (chef && (chef.powerChefId || chef.portraitId || chef.id)) || 'lola';
+    const id = KNOWN_CHEF_IDS.includes(raw) ? raw : 'lola';
+    return `./images/sprites/chef_${id}.webp`;
+  }
+
+  function preloadScenesOnce() {
+    if (sceneState.preloaded || !HAS_DOM) return;
+    sceneState.preloaded = true;
+    // Immediately warm all 8 full-body chibi sprites + portraits so actors paint on first frame
+    KNOWN_CHEF_IDS.forEach((cid) => {
+      try { const s = new Image(); s.src = `./images/sprites/chef_${cid}.webp`; } catch (_) {}
+      try { const p = new Image(); p.src = `./images/chefs/${cid}.webp`; } catch (_) {}
+    });
+    const urls = [SCENE_ASSETS.town, SCENE_ASSETS.kitchen, ...Object.values(SCENE_ASSETS.stalls)];
+    urls.forEach((src, i) => {
+      setTimeout(() => {
+        try { const img = new Image(); img.decoding = 'async'; img.src = src; } catch (_) {}
+      }, i * 80);
+    });
+    // Warm all 28 lightweight (~10 KB) 2.5D painterly ingredient & hub sprites so Phase 2 stalls paint with 0ms pop-in
+    const ingUrls = Array.from(new Set([...Object.values(ING_ART_MAP), ...Object.values(PROP_ART)]));
+    ingUrls.forEach((src) => {
+      try { const img = new Image(); img.decoding = 'async'; img.src = src; } catch (_) {}
+    });
+  }
+
+  function getPanBounds() {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const scale = Math.max(vw / TOWN_IMG_W, vh / TOWN_IMG_H);
+    const drawW = TOWN_IMG_W * scale;
+    const drawH = TOWN_IMG_H * scale;
+    const maxPanX = Math.max(0, (drawW - vw) / 2);
+    return { vw, vh, scale, drawW, drawH, maxPanX, isPortrait: vh > vw };
+  }
+
+  function syncTownCoverLayout() {
+    if (!sceneState.townBgEl || !sceneState.townPinsEl) return;
+    const b = getPanBounds();
+    if (!b.isPortrait) {
+      sceneState.portraitPanX = 0;
+    } else {
+      sceneState.portraitPanX = clamp(sceneState.portraitPanX, -b.maxPanX, b.maxPanX);
     }
-    // Check global card map if provided as rawNeeds._byCard
-    const globalHit = rawNeeds && rawNeeds._byCard && rawNeeds._byCard[cardName];
-    if (globalHit) {
-      const list = Array.isArray(globalHit) ? globalHit : [globalHit];
-      const names = list.filter(Boolean).map(String);
-      if (names.length) return `🎯 Cần cho ${names.slice(0, 2).join(', ')}`;
+    const panY = (!b.isPortrait && b.vw / b.vh > 1.85) ? b.drawH * 0.035 : 0;
+    const leftPx = (b.vw - b.drawW) / 2 + sceneState.portraitPanX;
+    const topPx = (b.vh - b.drawH) / 2 + panY;
+
+    const applyRect = (el) => {
+      el.style.width = b.drawW + 'px';
+      el.style.height = b.drawH + 'px';
+      el.style.left = leftPx + 'px';
+      el.style.top = topPx + 'px';
+    };
+    applyRect(sceneState.townBgEl);
+    applyRect(sceneState.townPinsEl);
+  }
+
+  function panTownToShop(shopKey) {
+    const meta = SHOP_MAP_META[shopKey];
+    if (!meta) return;
+    const b = getPanBounds();
+    if (!b.isPortrait || b.maxPanX <= 1) return;
+    // Target X of shop in drawn pixels -> center it in viewport
+    const shopPx = (meta.hit[0] / 100) * b.drawW;
+    const desiredPan = (b.drawW / 2) - shopPx;
+    sceneState.portraitPanX = clamp(desiredPan, -b.maxPanX, b.maxPanX);
+    syncTownCoverLayout();
+  }
+
+  function bindTownDrag(el) {
+    if (!el || el.dataset.dragBound) return;
+    el.dataset.dragBound = '1';
+    el.addEventListener('pointerdown', (e) => {
+      if (e.target && e.target.closest('button, .v25-shop-poi, .v25-actor, .v25-mobile-compass')) return;
+      sceneState.dragMoved = false;
+      const b = getPanBounds();
+      if (!b.isPortrait || b.maxPanX <= 4) return;
+      sceneState.dragActive = true;
+      sceneState.dragStartX = e.clientX;
+      sceneState.dragStartPan = sceneState.portraitPanX;
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!sceneState.dragActive) return;
+      const dx = e.clientX - sceneState.dragStartX;
+      if (Math.abs(dx) > 4) sceneState.dragMoved = true;
+      const b = getPanBounds();
+      sceneState.portraitPanX = clamp(sceneState.dragStartPan + dx, -b.maxPanX, b.maxPanX);
+      syncTownCoverLayout();
+    });
+    const endDrag = () => { sceneState.dragActive = false; };
+    el.addEventListener('pointerup', endDrag);
+    el.addEventListener('pointercancel', endDrag);
+
+    // Click/tap directly on the cobblestone street to walk your chef there like a live 2.5D RPG!
+    el.addEventListener('click', (e) => {
+      if (sceneState.dragMoved) { sceneState.dragMoved = false; return; }
+      if (sceneState.goCountdownActive) return;
+      if (e.target && e.target.closest('button, .v25-shop-poi, .v25-actor, .v25-mobile-compass')) return;
+      const ctx = sceneState.interactiveCtx;
+      if (ctx && typeof ctx.isPhase1CountdownActive === 'function' && ctx.isPhase1CountdownActive()) return;
+      const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+      if (!gs || !gs.player || (gs.phase || 1) !== 1 || !sceneState.townPinsEl) return;
+      const rect = sceneState.townPinsEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const pctX = ((e.clientX - rect.left) / rect.width) * 100;
+      const pctY = ((e.clientY - rect.top) / rect.height) * 100;
+      const [wx, wy] = pushOutOfTower(pctX, pctY);
+      spawnTapRipple(wx, wy);
+      walkPlayerToPoint(wx, wy, true);
+    });
+  }
+
+  function isDomOverlayVisible(el) {
+    if (!el || !HAS_DOM) return false;
+    if (el.classList.contains('hidden')) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    try {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    } catch (_) {}
+    return true;
+  }
+
+  function isUiBlockedForControls() {
+    if (!HAS_DOM) return true;
+    if (sceneState.goCountdownActive) return true;
+    if (sceneState.interactiveCtx && typeof sceneState.interactiveCtx.isPhase1CountdownActive === 'function' && sceneState.interactiveCtx.isPhase1CountdownActive()) return true;
+    if (document.body.classList.contains('rr-start-open')) return true;
+    if (document.querySelector('dialog[open]')) return true;
+    if (document.getElementById('hud-main-deck')?.dataset.tab === 'mat') return true;
+    for (const id of ['modal-barter', 'modal-action-cards', 'modal-snatch', 'modal-upgrades', 'modal-dumpster', 'modal-rival-kitchens', 'modal-level-up', 'modal-victory', 'hpvn-lobby', 'hpvn-log-modal']) {
+      if (isDomOverlayVisible(document.getElementById(id))) return true;
+    }
+    return false;
+  }
+
+  function bindKeyboardControlsOnce() {
+    if (sceneState.kbBound || !HAS_DOM) return;
+    sceneState.kbBound = true;
+    const DIR_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD']);
+    window.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (isUiBlockedForControls()) return;
+      if (!sceneState.stageRoot) return;
+      const sc = sceneState.stageRoot.dataset.scene;
+      const ctx = sceneState.interactiveCtx;
+      const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+      if (!gs) return;
+
+      if (DIR_KEYS.has(e.code)) {
+        e.preventDefault();
+        sceneState.keysDown.add(e.code);
+        ensureActorLoopRunning();
+      } else if (e.code === 'Space' || e.code === 'KeyE' || e.code === 'Enter') {
+        if (sc === 'town' && (gs.phase || 1) === 1) {
+          if (e.code === 'Enter' || e.code === 'Space') {
+            const bell = document.getElementById('btn-tabletop-bell');
+            const ae = document.activeElement;
+            const inHudAction = ae && ae.closest && ae.closest('#v25-bottom-hotbar, #v25-util-wrap, #hud-top-chrome, #coachmark-banner');
+            if (bell && !bell.disabled && !inHudAction) {
+              e.preventDefault();
+              bell.click();
+            }
+          }
+        } else if (sc === 'stall' && gs.phase === 2 && (e.code === 'Space' || e.code === 'KeyE')) {
+          e.preventDefault();
+          triggerStallProximityAction();
+        } else if (sc === 'kitchen' && gs.phase === 3 && (e.code === 'Space' || e.code === 'KeyE')) {
+          e.preventDefault();
+          triggerKitchenProximityAction();
+        }
+      }
+    });
+    window.addEventListener('keyup', (e) => { sceneState.keysDown.delete(e.code); });
+    window.addEventListener('blur', () => { sceneState.keysDown.clear(); sceneState.joyActive = false; sceneState.joyVx = 0; sceneState.joyVy = 0; });
+  }
+
+  function bindTouchJoystick(root) {
+    if (!root || root.dataset.joyBound) return;
+    root.dataset.joyBound = '1';
+    const maxR = 38;
+    const hideJoy = () => {
+      sceneState.joyActive = false;
+      sceneState.joyPointerId = null;
+      sceneState.joyVx = 0;
+      sceneState.joyVy = 0;
+      if (sceneState.joystickEl) sceneState.joystickEl.classList.remove('is-active');
+      if (sceneState.joystickKnobEl) sceneState.joystickKnobEl.style.transform = 'translate(-50%, -50%)';
+    };
+    root.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      if (sceneState.goCountdownActive || isUiBlockedForControls()) return;
+      const sc = root.dataset.scene;
+      // In Mobile Portrait Town preserve horizontal drag-to-pan; in Mobile Portrait or Ultra-Short Landscape Stall/Kitchen floor actors are hidden!
+      if (sc === 'town' && getPanBounds().isPortrait) return;
+      if ((sc === 'stall' || sc === 'kitchen') && window.matchMedia && (window.matchMedia('(max-width: 560px)').matches || window.matchMedia('(max-height: 460px) and (min-width: 600px)').matches)) return;
+      if (e.target && e.target.closest('button, input, label, .v25-platter-slot, .v25-hub-station, .v25-prep-card, .v25-wok-station, .v25-serve-pass, .v25-shop-poi, .v25-mobile-compass')) return;
+      sceneState.joyActive = true;
+      sceneState.joyPointerId = e.pointerId;
+      sceneState.joyOriginX = e.clientX;
+      sceneState.joyOriginY = e.clientY;
+      sceneState.joyVx = 0;
+      sceneState.joyVy = 0;
+      if (sceneState.joystickEl) {
+        sceneState.joystickEl.style.left = e.clientX + 'px';
+        sceneState.joystickEl.style.top = e.clientY + 'px';
+        sceneState.joystickEl.classList.add('is-active');
+      }
+      ensureActorLoopRunning();
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!sceneState.joyActive || e.pointerId !== sceneState.joyPointerId) return;
+      const dx = e.clientX - sceneState.joyOriginX;
+      const dy = e.clientY - sceneState.joyOriginY;
+      const dist = Math.hypot(dx, dy);
+      const clamped = Math.min(dist, maxR);
+      const nx = dist > 6 ? (dx / dist) : 0;
+      const ny = dist > 6 ? (dy / dist) : 0;
+      const power = dist > 6 ? clamped / maxR : 0;
+      sceneState.joyVx = nx * power;
+      sceneState.joyVy = ny * power;
+      if (sceneState.joystickKnobEl) {
+        sceneState.joystickKnobEl.style.transform = `translate(calc(-50% + ${(nx * clamped).toFixed(1)}px), calc(-50% + ${(ny * clamped).toFixed(1)}px))`;
+      }
+    });
+    window.addEventListener('pointerup', (e) => { if (e.pointerId === sceneState.joyPointerId) hideJoy(); });
+    window.addEventListener('pointercancel', (e) => { if (e.pointerId === sceneState.joyPointerId) hideJoy(); });
+  }
+
+  function ensureStageMounted() {
+    if (!HAS_DOM) return null;
+    const host = document.getElementById('webgl-canvas');
+    if (!host) return null;
+    if (sceneState.stageRoot && sceneState.stageRoot.parentElement === host) {
+      return sceneState.stageRoot;
+    }
+    host.innerHTML = '';
+    const root = document.createElement('div');
+    root.id = 'v25-stage-root';
+    root.className = 'v25-stage-root';
+    root.dataset.scene = 'town';
+    root.innerHTML = `
+      <section class="v25-scene v25-scene-town" id="v25-scene-town" aria-label="Khu phố Chợ Việt 2.5D">
+        <img class="v25-world-bg" id="v25-town-bg" src="${SCENE_ASSETS.town}" alt="Khu phố Chợ Bến Thành" decoding="async" />
+        <div class="v25-world-vignette"></div>
+        <div class="v25-map-pins" id="v25-map-pins">
+          <svg class="v25-map-svg" id="v25-map-svg" viewBox="0 0 1280 720" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div class="v25-map-entities" id="v25-map-entities"></div>
+          <div class="v25-dust-layer" id="v25-dust-layer" aria-hidden="true"></div>
+          <div class="v25-char-layer" id="v25-char-layer" aria-label="Các đầu bếp trên phố chợ"></div>
+        </div>
+        <div class="v25-mobile-compass" id="v25-mobile-compass" aria-label="Chọn nhanh 7 khu chợ"></div>
+      </section>
+      <section class="v25-scene v25-scene-stall" id="v25-scene-stall" aria-label="Quầy sạp chợ 2.5D">
+        <img class="v25-stall-bg" id="v25-stall-bg" src="${SCENE_ASSETS.stalls.chop}" alt="Quầy sạp chợ Việt Nam" decoding="async" />
+        <div class="v25-world-vignette v25-stall-vignette"></div>
+        <div class="v25-stall-stage" id="v25-stall-stage"></div>
+        <div class="v25-floor-actors" id="v25-stall-actors" aria-label="Đầu bếp hoạt động tại sạp"></div>
+      </section>
+      <section class="v25-scene v25-scene-kitchen" id="v25-scene-kitchen" aria-label="Bếp Lửa Đông Dương 2.5D">
+        <img class="v25-stall-bg" id="v25-kitchen-bg" src="${SCENE_ASSETS.kitchen}" alt="Bếp Lửa Đông Dương" decoding="async" />
+        <div class="v25-world-vignette v25-kitchen-vignette"></div>
+        <div class="v25-kitchen-stage" id="v25-kitchen-stage"></div>
+        <div class="v25-floor-actors" id="v25-kitchen-actors" aria-label="Đầu bếp nấu ăn trực tiếp"></div>
+      </section>
+      <div class="v25-joystick" id="v25-joystick" aria-hidden="true">
+        <div class="v25-joystick-knob" id="v25-joystick-knob"></div>
+      </div>
+    `;
+    host.appendChild(root);
+
+    // Mount #v25-go-countdown directly on document.body (top-level stacking context above #tt-bell-zone z-index: 30!)
+    let goEl = document.getElementById('v25-go-countdown');
+    if (!goEl) {
+      goEl = document.createElement('div');
+      goEl.className = 'v25-go-countdown';
+      goEl.id = 'v25-go-countdown';
+      goEl.setAttribute('aria-live', 'assertive');
+      goEl.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(goEl);
+    }
+
+    sceneState.stageRoot = root;
+    sceneState.townSceneEl = root.querySelector('#v25-scene-town');
+    sceneState.townBgEl = root.querySelector('#v25-town-bg');
+    sceneState.townPinsEl = root.querySelector('#v25-map-pins');
+    sceneState.townSvgEl = root.querySelector('#v25-map-svg');
+    sceneState.charLayerEl = root.querySelector('#v25-char-layer');
+    sceneState.dustLayerEl = root.querySelector('#v25-dust-layer');
+    sceneState.stallSceneEl = root.querySelector('#v25-scene-stall');
+    sceneState.stallBgEl = root.querySelector('#v25-stall-bg');
+    sceneState.stallStageEl = root.querySelector('#v25-stall-stage');
+    sceneState.stallActorsEl = root.querySelector('#v25-stall-actors');
+    sceneState.kitchenSceneEl = root.querySelector('#v25-scene-kitchen');
+    sceneState.kitchenStageEl = root.querySelector('#v25-kitchen-stage');
+    sceneState.kitchenActorsEl = root.querySelector('#v25-kitchen-actors');
+    sceneState.joystickEl = root.querySelector('#v25-joystick');
+    sceneState.joystickKnobEl = root.querySelector('#v25-joystick-knob');
+    sceneState.goOverlayEl = goEl;
+    sceneState.compassEl = root.querySelector('#v25-mobile-compass');
+
+    bindTownDrag(sceneState.townSceneEl);
+    bindKeyboardControlsOnce();
+    bindTouchJoystick(root);
+    if (!sceneState.captureFlushBound) {
+      sceneState.captureFlushBound = true;
+      // Capture-phase guard ensures sizzling/ready/serving woks flush even before hpvn.js online listeners run!
+      document.addEventListener('click', (e) => {
+        if (sceneState.stageRoot?.dataset?.scene !== 'kitchen') return;
+        const t = e.target && e.target.closest ? e.target.closest('#btn-next-day, #btn-tabletop-bell') : null;
+        if (t && !t.disabled && hasActiveWoks()) {
+          flushReadyWoks();
+        }
+      }, true);
+    }
+    window.addEventListener('resize', syncTownCoverLayout);
+    preloadScenesOnce();
+    syncTownCoverLayout();
+    return root;
+  }
+
+  // ---- LIVING 2.5D FULL-BODY CHARACTER ENGINE (PATHFINDING + WALK PHYSICS + WASD) ----
+  function spawnDustPuff(x, y) {
+    if (!sceneState.dustLayerEl || prefersReducedMotion()) return;
+    if (sceneState.dustLayerEl.childElementCount > 24) return;
+    const d = document.createElement('span');
+    d.className = 'v25-dust-puff';
+    d.style.left = (x + (Math.random() - 0.5) * 1.4).toFixed(2) + '%';
+    d.style.top = (y + (Math.random() - 0.5) * 0.8).toFixed(2) + '%';
+    sceneState.dustLayerEl.appendChild(d);
+    setTimeout(() => d.remove(), 420);
+  }
+
+  function spawnTapRipple(x, y) {
+    if (!sceneState.dustLayerEl) return;
+    const r = document.createElement('span');
+    r.className = 'v25-tap-ripple';
+    r.style.left = x.toFixed(2) + '%';
+    r.style.top = y.toFixed(2) + '%';
+    sceneState.dustLayerEl.appendChild(r);
+    setTimeout(() => r.remove(), 620);
+  }
+
+  function findNearestShop(x, y, maxDist) {
+    let bestKey = null, bestD = maxDist;
+    for (const key of SHOP_ORDER) {
+      const m = SHOP_MAP_META[key];
+      const d = Math.min(
+        Math.hypot(m.char[0] - x, m.char[1] - y),
+        Math.hypot(m.hit[0] - x, m.hit[1] - y)
+      );
+      if (d < bestD) { bestD = d; bestKey = key; }
+    }
+    return bestKey;
+  }
+
+  function getActorTargetPos(locKey, clusterIdx) {
+    const base = (SHOP_MAP_META[locKey] || SHOP_MAP_META.island).char;
+    const off = CHEF_CLUSTER_OFFSETS[clusterIdx % CHEF_CLUSTER_OFFSETS.length];
+    return pushOutOfTower(base[0] + off[0], base[1] + off[1]);
+  }
+
+  function ensureActorDom(chef, isMe, initX, initY) {
+    const id = String(chef.id);
+    let actor = sceneState.actors.get(id);
+    const col = chef.colorHex || '#f59e0b';
+    const label = isMe ? `${chef.short || chef.name} (Bạn)` : (chef.short || chef.name);
+    const sprUrl = chefSpriteSrc(chef);
+    const fallbackUrl = chefPortraitSrc(chef);
+
+    if (!actor && sceneState.charLayerEl) {
+      const el = document.createElement('div');
+      el.className = `v25-actor v25-chef-pin ${isMe ? 'is-me' : 'is-rival'}`;
+      el.setAttribute('data-chef-id', id);
+      el.style.setProperty('--c-col', col);
+      el.innerHTML = `
+        <div class="v25-actor-speech" style="display:none;"></div>
+        <div class="v25-actor-body">
+          ${isMe ? '<div class="v25-actor-ring"></div>' : ''}
+          <div class="v25-actor-shadow"></div>
+          <div class="v25-actor-flip">
+            <div class="v25-actor-bob">
+              <img class="v25-actor-sprite" src="${sprUrl}" alt="${esc(chef.name)}" decoding="sync"
+                onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${fallbackUrl}';this.classList.add('is-fallback-port');}"/>
+            </div>
+          </div>
+        </div>
+        <div class="v25-actor-name">${esc(label)}</div>
+      `;
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!actor || actor.isMe) return;
+        const ctx = sceneState.interactiveCtx;
+        if (ctx && typeof ctx.onInspectRival === 'function') ctx.onInspectRival(id);
+      });
+      sceneState.charLayerEl.appendChild(el);
+      actor = {
+        id,
+        chef,
+        isMe,
+        x: initX,
+        y: initY,
+        homeX: initX,
+        homeY: initY,
+        waypoints: [],
+        facing: initX > 50 ? -1 : 1,
+        walkPhase: Math.random() * Math.PI * 2,
+        moving: false,
+        speed: 28,
+        idleSeed: Math.random() * 10,
+        nextStrollAt: performance.now() + 2800 + Math.random() * 4500,
+        hopPulse: 0,
+        dustCooldown: 0,
+        lastLoc: chef.currentLocation || 'island',
+        autoSelectShop: null,
+        onArrive: null,
+        el,
+        flipEl: el.querySelector('.v25-actor-flip'),
+        bobEl: el.querySelector('.v25-actor-bob'),
+        shadowEl: el.querySelector('.v25-actor-shadow'),
+        speechEl: el.querySelector('.v25-actor-speech'),
+        nameEl: el.querySelector('.v25-actor-name'),
+        spriteEl: el.querySelector('.v25-actor-sprite'),
+      };
+      sceneState.actors.set(id, actor);
+      applyActorDom(actor, performance.now());
+    } else if (actor) {
+      actor.chef = chef;
+      actor.isMe = isMe;
+      actor.el.classList.toggle('is-me', isMe);
+      actor.el.classList.toggle('is-rival', !isMe);
+      actor.el.style.setProperty('--c-col', col);
+      if (actor.nameEl && actor.nameEl.textContent !== label) actor.nameEl.textContent = label;
+      if (actor.spriteEl && actor.spriteEl.getAttribute('src') !== sprUrl) {
+        actor.spriteEl.removeAttribute('data-fb');
+        actor.spriteEl.classList.remove('is-fallback-port');
+        actor.spriteEl.setAttribute('src', sprUrl);
+      }
+      if (isMe && !actor.el.querySelector('.v25-actor-ring')) {
+        const ring = document.createElement('div');
+        ring.className = 'v25-actor-ring';
+        actor.el.querySelector('.v25-actor-body')?.prepend(ring);
+      } else if (!isMe) {
+        actor.el.querySelector('.v25-actor-ring')?.remove();
+      }
+    }
+    return actor;
+  }
+
+  function setActorSpeech(actor, text) {
+    if (!actor || !actor.speechEl) return;
+    if (text) {
+      actor.speechEl.textContent = text;
+      actor.speechEl.style.display = '';
+    } else {
+      actor.speechEl.style.display = 'none';
+    }
+  }
+
+  function applyActorDom(actor, nowMs) {
+    if (!actor || !actor.el) return;
+    actor.el.style.left = actor.x.toFixed(2) + '%';
+    actor.el.style.top = actor.y.toFixed(2) + '%';
+    actor.el.style.zIndex = String(100 + Math.round(actor.y * 10) + (actor.isMe ? 8 : 0));
+    actor.el.classList.toggle('is-walking', actor.moving);
+
+    if (actor.flipEl) {
+      actor.flipEl.style.transform = actor.facing < 0 ? 'scaleX(-1)' : 'scaleX(1)';
+    }
+    if (actor.bobEl) {
+      let ty = 0, rot = 0, sx = 1, sy = 1;
+      if (actor.moving && !prefersReducedMotion()) {
+        const s = Math.sin(actor.walkPhase);
+        const hop = Math.abs(s);
+        ty = -hop * 8.5;
+        rot = s * 6.5;
+        sx = hop < 0.22 ? 1.07 : 0.965;
+        sy = hop < 0.22 ? 0.93 : 1.04;
+      } else {
+        const t = nowMs * 0.0026 + actor.idleSeed;
+        const br = prefersReducedMotion() ? 0 : Math.sin(t);
+        sy = 1 + br * 0.03;
+        sx = 1 - br * 0.018;
+        if (actor.hopPulse > 0.01 && !prefersReducedMotion()) {
+          ty = -Math.sin(actor.hopPulse * Math.PI) * 11;
+          sx = 1 + (1 - actor.hopPulse) * 0.04;
+        }
+      }
+      actor.bobEl.style.transform = `translate3d(0,${ty.toFixed(1)}px,0) rotate(${rot.toFixed(1)}deg) scale(${sx.toFixed(3)},${sy.toFixed(3)})`;
+      if (actor.shadowEl) {
+        const shScale = clamp(1 + ty * 0.026, 0.68, 1.08);
+        actor.shadowEl.style.transform = `translateX(-50%) scale(${shScale.toFixed(2)})`;
+        actor.shadowEl.style.opacity = clamp(0.62 + ty * 0.025, 0.32, 0.68).toFixed(2);
+      }
+    }
+  }
+
+  function walkActorToShop(chefId, shopKey, opts = {}) {
+    const actor = sceneState.actors.get(String(chefId));
+    if (!actor || !SHOP_MAP_META[shopKey]) return;
+    let cIdx = typeof opts.clusterIdx === 'number' ? opts.clusterIdx : 0;
+    let [tx, ty] = getActorTargetPos(shopKey, cIdx);
+    // Avoid landing directly on top of another chef standing at or heading to this stall
+    if (typeof opts.clusterIdx !== 'number') {
+      const occupied = (px, py) => {
+        for (const [oid, other] of sceneState.actors.entries()) {
+          if (oid === String(chefId)) continue;
+          if (Math.hypot(other.x - px, other.y - py) < 7.2) return true;
+          if (typeof other.homeX === 'number' && Math.hypot(other.homeX - px, other.homeY - py) < 7.2) return true;
+        }
+        return false;
+      };
+      for (let attempt = 0; attempt < CHEF_CLUSTER_OFFSETS.length; attempt++) {
+        const cand = getActorTargetPos(shopKey, attempt);
+        if (!occupied(cand[0], cand[1])) { tx = cand[0]; ty = cand[1]; break; }
+      }
+    }
+    actor.homeX = tx;
+    actor.homeY = ty;
+    actor.speed = opts.speed || 30;
+    actor.autoSelectShop = null;
+    actor.onArrive = typeof opts.onArrive === 'function' ? opts.onArrive : null;
+    if (prefersReducedMotion() || opts.instant) {
+      actor.x = tx;
+      actor.y = ty;
+      actor.waypoints = [];
+      actor.moving = false;
+      actor.hopPulse = 0.8;
+      applyActorDom(actor, performance.now());
+      const cb = actor.onArrive;
+      actor.onArrive = null;
+      if (typeof cb === 'function') cb(actor.id);
+    } else {
+      actor.waypoints = computeStreetPath(actor.x, actor.y, tx, ty);
+      actor.moving = actor.waypoints.length > 0;
+      if (!actor.moving && typeof actor.onArrive === 'function') {
+        const cb = actor.onArrive;
+        actor.onArrive = null;
+        cb(actor.id);
+      } else {
+        ensureActorLoopRunning();
+      }
+    }
+  }
+
+  function walkPlayerToPoint(wx, wy, autoSelectNearby = true) {
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+    if (!gs || !gs.player) return;
+    const actor = sceneState.actors.get(String(gs.player.id));
+    if (!actor) return;
+    actor.speed = 32;
+    actor.homeX = wx;
+    actor.homeY = wy;
+    actor.autoSelectShop = autoSelectNearby ? findNearestShop(wx, wy, 13.5) : null;
+    actor.waypoints = computeStreetPath(actor.x, actor.y, wx, wy);
+    actor.moving = actor.waypoints.length > 0;
+    if (actor.autoSelectShop && typeof ctx.onSelectMarket === 'function') {
+      ctx.onSelectMarket(actor.autoSelectShop);
+      audioAPI.play('dial');
+    } else {
+      audioAPI.play('hop');
+    }
+    ensureActorLoopRunning();
+  }
+
+  function resetTouchJoystickState() {
+    sceneState.joyActive = false;
+    sceneState.joyPointerId = null;
+    sceneState.joyVx = 0;
+    sceneState.joyVy = 0;
+    if (sceneState.joystickEl) sceneState.joystickEl.classList.remove('is-active');
+    if (sceneState.joystickKnobEl) sceneState.joystickKnobEl.style.transform = 'translate(-50%, -50%)';
+  }
+
+  function cancelPhase1GoCountdown() {
+    (sceneState.goCountdownTimers || []).forEach(id => clearTimeout(id));
+    sceneState.goCountdownTimers = [];
+    const wasActive = sceneState.goCountdownActive;
+    sceneState.goCountdownActive = false;
+    resetTouchJoystickState();
+    if (sceneState.goOverlayEl) {
+      sceneState.goOverlayEl.className = 'v25-go-countdown';
+      sceneState.goOverlayEl.innerHTML = '';
+      sceneState.goOverlayEl.setAttribute('aria-hidden', 'true');
+    }
+    if (wasActive && HAS_DOM && typeof window.syncTabletopBellUI === 'function') {
+      window.syncTabletopBellUI();
+    }
+  }
+
+  function isGoCountdownActive() {
+    return !!sceneState.goCountdownActive;
+  }
+
+  function playPhase1GoCountdown(dayNum, onGo, opts = {}) {
+    ensureStageMounted();
+    cancelPhase1GoCountdown();
+    const fast = !!(opts.instant || prefersReducedMotion() || (HAS_DOM && new URLSearchParams(window.location.search).has('botmode')));
+    if (fast || !sceneState.goOverlayEl) {
+      if (typeof onGo === 'function') onGo();
+      return;
+    }
+
+    const ov = sceneState.goOverlayEl;
+    const d = Math.max(1, Number(dayNum) || 1);
+    sceneState.goCountdownActive = true;
+    sceneState.keysDown.clear();
+    resetTouchJoystickState();
+    ov.setAttribute('aria-hidden', 'false');
+    if (HAS_DOM && typeof window.syncTabletopBellUI === 'function') window.syncTabletopBellUI();
+
+    const renderStep = (numText, subText, stepCls) => {
+      ov.className = `v25-go-countdown is-active ${stepCls}`;
+      ov.innerHTML = `
+        <div class="v25-go-day-pill">☀️ NGÀY ${d} • CHUẨN BỊ ĐI CHỢ!</div>
+        <div class="v25-go-burst">
+          <div class="v25-go-ring"></div>
+          <div class="v25-go-num">${esc(numText)}</div>
+        </div>
+        <div class="v25-go-sub">${esc(subText)}</div>
+      `;
+    };
+
+    const stepMs = Math.max(250, Number(opts.stepMs) || 640);
+    renderStep('3', 'Sẵn sàng chọn chợ...', 'is-s3');
+    audioAPI.tickCountdown(3);
+
+    const t1 = setTimeout(() => {
+      renderStep('2', 'Chuẩn bị lao ra phố...', 'is-s2');
+      audioAPI.tickCountdown(2);
+    }, stepMs);
+
+    const t2 = setTimeout(() => {
+      renderStep('1', 'Sắp xuất phát!!', 'is-s1');
+      audioAPI.tickCountdown(1);
+    }, stepMs * 2);
+
+    const t3 = setTimeout(() => {
+      sceneState.goCountdownActive = false;
+      renderStep('GO!', '🛵 TẤT CẢ CÙNG CHẠY VÀO CHỢ!', 'is-go');
+      audioAPI.play('bell');
+      if (HAS_DOM && typeof window.syncTabletopBellUI === 'function') window.syncTabletopBellUI();
+      if (typeof onGo === 'function') onGo();
+    }, stepMs * 3);
+
+    const t4 = setTimeout(() => {
+      ov.className = 'v25-go-countdown';
+      ov.innerHTML = '';
+      ov.setAttribute('aria-hidden', 'true');
+      sceneState.goCountdownTimers = [];
+    }, stepMs * 3 + 740);
+
+    sceneState.goCountdownTimers = [t1, t2, t3, t4];
+  }
+
+  function launchPhase1GoRush(chefsList, onChefArrive) {
+    if (!Array.isArray(chefsList) || !chefsList.length) return;
+    const counts = {};
+    const fast = prefersReducedMotion() || (HAS_DOM && new URLSearchParams(window.location.search).has('botmode'));
+    chefsList.forEach((c, orderIdx) => {
+      if (!c) return;
+      const dest = (c.selectedDestination && SHOP_MAP_META[c.selectedDestination]) ? c.selectedDestination : (c.currentLocation || 'island');
+      if (!SHOP_MAP_META[dest]) return;
+      const idx = counts[dest] || 0;
+      counts[dest] = idx + 1;
+      const actor = sceneState.actors.get(String(c.id));
+      if (actor) {
+        const rushVerbs = ['Vào', 'Săn', 'Chạy', 'Ghé'];
+        const verb = rushVerbs[orderIdx % rushVerbs.length];
+        setActorSpeech(actor, `${SHOP_MAP_META[dest].icon} ${verb} ${SHOP_MAP_META[dest].short}!`);
+      }
+      const speed = 34 + (orderIdx % 3) * 4;
+      walkActorToShop(c.id, dest, {
+        clusterIdx: idx,
+        speed,
+        instant: fast,
+        onArrive: (cid) => {
+          if (typeof onChefArrive === 'function') onChefArrive(cid);
+        },
+      });
+    });
+  }
+
+  function walkChefsToMarkets(chefsList) {
+    if (!Array.isArray(chefsList) || !chefsList.length) return;
+    const counts = {};
+    const fast = prefersReducedMotion() || new URLSearchParams(window.location.search).has('botmode');
+    chefsList.forEach(c => {
+      if (!c) return;
+      const dest = (c.selectedDestination && SHOP_MAP_META[c.selectedDestination]) ? c.selectedDestination : 'island';
+      const idx = counts[dest] || 0;
+      counts[dest] = idx + 1;
+      const actor = sceneState.actors.get(String(c.id));
+      if (actor) {
+        actor.lastLoc = dest;
+        setActorSpeech(actor, `${SHOP_MAP_META[dest].icon} Tới liền!`);
+      }
+      walkActorToShop(c.id, dest, { clusterIdx: idx, speed: 46, instant: fast });
+    });
+  }
+
+  function updateTownGpsSvg(gs) {
+    if (!sceneState.townSvgEl || !gs || !gs.player) return;
+    const p = gs.player;
+    const phase = gs.phase || 1;
+    const selKey = p.selectedDestination || 'fruit';
+    const actor = sceneState.actors.get(String(p.id));
+    const px = actor ? actor.x : (SHOP_MAP_META[p.currentLocation] || SHOP_MAP_META.island).char[0];
+    const py = actor ? actor.y : (SHOP_MAP_META[p.currentLocation] || SHOP_MAP_META.island).char[1];
+    const sig = `${phase}|${selKey}|${px.toFixed(0)},${py.toFixed(0)}`;
+    if (sig === sceneState.gpsCacheSig) return;
+    sceneState.gpsCacheSig = sig;
+
+    let svgHtml = `
+      <defs>
+        <radialGradient id="v25WpGlow" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#fde047" stop-opacity="0.60"/>
+          <stop offset="70%" stop-color="#f59e0b" stop-opacity="0.16"/>
+          <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+        </radialGradient>
+      </defs>`;
+    if (phase === 1 && SHOP_MAP_META[selKey]) {
+      const dst = SHOP_MAP_META[selKey];
+      const dx = (dst.hit[0] / 100) * TOWN_IMG_W;
+      const dy = (dst.hit[1] / 100) * TOWN_IMG_H;
+      svgHtml += `
+        <ellipse cx="${dx}" cy="${dy}" rx="124" ry="60" fill="url(#v25WpGlow)"/>
+        <ellipse class="v25-wp-ring" cx="${dx}" cy="${dy}" rx="108" ry="50" fill="none" stroke="#fde047" stroke-width="4" stroke-dasharray="12 8"/>
+      `;
+      const dist = Math.hypot(px - dst.char[0], py - dst.char[1]);
+      if (dist > 7) {
+        const sx = (px / 100) * TOWN_IMG_W;
+        const sy = (py / 100) * TOWN_IMG_H - 6;
+        const mx = (sx + dx) / 2;
+        const my = Math.min(sy, dy) - 34;
+        svgHtml += `
+          <path class="v25-gps-path" d="M ${sx.toFixed(0)} ${sy.toFixed(0)} Q ${mx.toFixed(0)} ${my.toFixed(0)} ${dx.toFixed(0)} ${dy.toFixed(0)}"
+            fill="none" stroke="#fef08a" stroke-width="5" stroke-dasharray="10 10" stroke-linecap="round"/>
+          <circle cx="${dx.toFixed(0)}" cy="${dy.toFixed(0)}" r="7" fill="#fef08a" stroke="#78350f" stroke-width="2"/>
+        `;
+      }
+    }
+    sceneState.townSvgEl.innerHTML = svgHtml;
+  }
+
+  function getInputVector() {
+    let vx = 0, vy = 0;
+    if (sceneState.keysDown.has('ArrowLeft') || sceneState.keysDown.has('KeyA')) vx -= 1;
+    if (sceneState.keysDown.has('ArrowRight') || sceneState.keysDown.has('KeyD')) vx += 1;
+    if (sceneState.keysDown.has('ArrowUp') || sceneState.keysDown.has('KeyW')) vy -= 1;
+    if (sceneState.keysDown.has('ArrowDown') || sceneState.keysDown.has('KeyS')) vy += 1;
+    if (vx === 0 && vy === 0 && sceneState.joyActive) {
+      vx = sceneState.joyVx;
+      vy = sceneState.joyVy;
+    }
+    const len = Math.hypot(vx, vy);
+    if (len > 1) { vx /= len; vy /= len; }
+    return [vx, vy];
+  }
+
+  function createFloorActorDom(container, chef, isMe) {
+    const el = document.createElement('div');
+    el.className = `v25-floor-actor ${isMe ? 'is-me' : 'is-rival'}`;
+    el.setAttribute('data-chef-id', String(chef.id));
+    el.style.setProperty('--c-col', chef.colorHex || '#f59e0b');
+    const sprUrl = chefSpriteSrc(chef);
+    const fallbackUrl = chefPortraitSrc(chef);
+    const label = isMe ? `${chef.short || chef.name} (Bạn)` : (chef.short || chef.name);
+    el.innerHTML = `
+      <div class="v25-actor-speech" style="display:none;"></div>
+      <div class="v25-actor-carry" style="display:none;"></div>
+      <div class="v25-actor-body">
+        ${isMe ? '<div class="v25-actor-ring"></div>' : ''}
+        <div class="v25-actor-shadow"></div>
+        <div class="v25-actor-flip">
+          <div class="v25-actor-bob">
+            <img class="v25-actor-sprite" src="${sprUrl}" alt="${esc(chef.name)}" decoding="sync"
+              onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${fallbackUrl}';this.classList.add('is-fallback-port');}"/>
+          </div>
+        </div>
+      </div>
+      <div class="v25-actor-name">${esc(label)}</div>
+    `;
+    container.appendChild(el);
+    return {
+      id: String(chef.id),
+      chef,
+      isMe,
+      x: isMe ? 50 : 32,
+      y: isMe ? 79 : 40,
+      tx: null,
+      ty: null,
+      facing: 1,
+      walkPhase: Math.random() * 6,
+      moving: false,
+      hopPulse: 0,
+      speed: isMe ? 52 : 24,
+      idleSeed: Math.random() * 10,
+      nextStrollAt: performance.now() + 2000 + Math.random() * 3500,
+      onArrive: null,
+      carryUntil: 0,
+      kicked: false,
+      el,
+      flipEl: el.querySelector('.v25-actor-flip'),
+      bobEl: el.querySelector('.v25-actor-bob'),
+      shadowEl: el.querySelector('.v25-actor-shadow'),
+      speechEl: el.querySelector('.v25-actor-speech'),
+      carryEl: el.querySelector('.v25-actor-carry'),
+      spriteEl: el.querySelector('.v25-actor-sprite'),
+      nameEl: el.querySelector('.v25-actor-name'),
+    };
+  }
+
+  function showFloorCarry(actor, contentHtml, durationMs = 900) {
+    if (!actor || !actor.carryEl) return;
+    if (!contentHtml) {
+      actor.carryEl.style.display = 'none';
+      actor.carryEl.innerHTML = '';
+      actor.carryUntil = 0;
+      return;
+    }
+    actor.carryEl.innerHTML = contentHtml;
+    actor.carryEl.style.display = 'flex';
+    actor.carryUntil = durationMs > 0 ? (performance.now() + durationMs) : 0;
+  }
+
+  function applyFloorActorDom(actor, nowMs) {
+    if (!actor || !actor.el) return;
+    actor.el.style.left = actor.x.toFixed(2) + '%';
+    actor.el.style.top = actor.y.toFixed(2) + '%';
+    actor.el.style.zIndex = String(actor.isMe ? 24 : 18);
+    actor.el.classList.toggle('is-walking', actor.moving);
+    if (actor.carryUntil > 0 && nowMs >= actor.carryUntil) {
+      showFloorCarry(actor, '', 0);
+    }
+    if (actor.flipEl) {
+      actor.flipEl.style.transform = actor.facing < 0 ? 'scaleX(-1)' : 'scaleX(1)';
+    }
+    if (actor.bobEl) {
+      let ty = 0, rot = 0, sx = 1, sy = 1;
+      if (actor.moving && !prefersReducedMotion()) {
+        const s = Math.sin(actor.walkPhase);
+        const hop = Math.abs(s);
+        ty = -hop * 9;
+        rot = s * 7;
+        sx = hop < 0.22 ? 1.07 : 0.96;
+        sy = hop < 0.22 ? 0.93 : 1.04;
+      } else {
+        const br = prefersReducedMotion() ? 0 : Math.sin(nowMs * 0.0028 + actor.idleSeed);
+        sy = 1 + br * 0.03;
+        sx = 1 - br * 0.018;
+        if (actor.hopPulse > 0.01 && !prefersReducedMotion()) {
+          ty = -Math.sin(actor.hopPulse * Math.PI) * 12;
+        }
+      }
+      actor.bobEl.style.transform = `translate3d(0,${ty.toFixed(1)}px,0) rotate(${rot.toFixed(1)}deg) scale(${sx.toFixed(3)},${sy.toFixed(3)})`;
+      if (actor.shadowEl) {
+        const sc = clamp(1 + ty * 0.025, 0.68, 1.08);
+        actor.shadowEl.style.transform = `translateX(-50%) scale(${sc.toFixed(2)})`;
+      }
+    }
+  }
+
+  // Exact mapping of all 23 canonical Vietnamese ingredients + stall props -> bespoke 2.5D painterly WebP sprites
+  const ING_ART_MAP = {
+    'thịt ba rọi': './images/ingredients/ing_baroi.webp',
+    'sườn heo cốt lết': './images/ingredients/ing_suon.webp',
+    'bắp bò tươi': './images/ingredients/ing_bapbo.webp',
+    'xoài cát hòa lộc': './images/ingredients/ing_xoai.webp',
+    'dưa hấu long an': './images/ingredients/ing_duahau.webp',
+    'chanh ớt tươi': './images/ingredients/ing_chanhot.webp',
+    'rau thơm & dưa leo': './images/ingredients/ing_rauthom.webp',
+    'giá đỗ & hẹ': './images/ingredients/ing_giado.webp',
+    'hành ngò tươi': './images/ingredients/ing_hanhngo.webp',
+    'bánh mì sài gòn': './images/ingredients/ing_banhmi.webp',
+    'bánh phở tươi': './images/ingredients/ing_banhpho.webp',
+    'gạo tấm thơm': './images/ingredients/ing_gaotam.webp',
+    'tôm sú tươi': './images/ingredients/ing_tomsu.webp',
+    'cua biển cà mau': './images/ingredients/ing_cuabien.webp',
+    'trứng gà ta': './images/ingredients/ing_trungga.webp',
+    'hồi quế thảo mộc': './images/ingredients/ing_hoique.webp',
+    'mắm ruốc huế': './images/ingredients/ing_mamruoc.webp',
+    'nước cốt dừa bến tre': './images/ingredients/ing_nuocdua.webp',
+    'rượu nếp cẩm': './images/ingredients/ing_ruounep.webp',
+    'sốt bí truyền': './images/ingredients/ing_sotbi.webp',
+    'đậu hũ hoàng gia': './images/ingredients/ing_dauhu.webp',
+    'đậu hũ hảo hạng': './images/ingredients/ing_dauhu.webp',
+    'sô-cô-la đặc sản': './images/ingredients/ing_socola.webp',
+    'gia vị ảo thuật': './images/ingredients/ing_wild.webp',
+  };
+  const PROP_ART = {
+    basket: './images/ingredients/prop_basket.webp',
+    trash: './images/ingredients/hub_trash.webp',
+    upgrade: './images/ingredients/hub_upgrade.webp',
+    action: './images/ingredients/hub_action.webp',
+    choc: './images/ingredients/ing_socola.webp',
+    dumpster: './images/ingredients/hub_dumpster.webp',
+  };
+
+  function ingredientSpriteSrc(cardOrName) {
+    const raw = typeof cardOrName === 'string' ? cardOrName : (cardOrName && cardOrName.name) || '';
+    const key = String(raw).trim().toLowerCase();
+    if (ING_ART_MAP[key]) return ING_ART_MAP[key];
+    for (const [k, url] of Object.entries(ING_ART_MAP)) {
+      if (key && (key.includes(k) || k.includes(key))) return url;
     }
     return '';
   }
 
-  function getMarketMeta(key) {
-    const zone = sceneState.marketZones[key];
-    const base = zone ? zone.meta : { key, emoji: '🏪', name: key, short: key, cost: 0, color: 0xfbbf24 };
-    const icMarkets = (sceneState.interactiveCtx && sceneState.interactiveCtx.markets)
-      || (sceneState.ctx && sceneState.ctx.markets);
-    const live = icMarkets && icMarkets[key];
-    if (!live) return base;
-    return {
-      key,
-      emoji: live.emoji || base.emoji,
-      name: live.name || base.name,
-      short: live.shortName || base.short,
-      cost: typeof live.cost === 'number' ? live.cost : base.cost,
-      color: typeof live.color === 'number' ? live.color : base.color,
-      shelfCount: typeof live.shelfCount === 'number' ? live.shelfCount : (Array.isArray(live.shelf) ? live.shelf.length : 0),
-    };
+  function renderFoodArtHtml(src, fallbackEmoji, altText) {
+    if (!src) return `<span class="v25-food-ico">${esc(fallbackEmoji || '🍲')}</span>`;
+    return `<img class="v25-food-art" src="${src}" alt="${esc(altText || '')}" decoding="sync" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='block';" /><span class="v25-food-ico" style="display:none;">${esc(fallbackEmoji || '🍲')}</span>`;
   }
 
-  function getActiveMarketDataSafe() {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.getActiveMarketData === 'function') {
-      try { return ic.getActiveMarketData() || null; } catch (_) {}
+  function getStallPlayerHomeY() {
+    if (!HAS_DOM) return 85.2;
+    return window.innerHeight <= 680 ? 81.8 : 85.2;
+  }
+
+  function getStallRivalHomeY() {
+    if (!HAS_DOM) return 38;
+    return window.innerHeight <= 680 ? 33.5 : 38;
+  }
+
+  // ---- PHASE 2 OVERCOOKED LIVE STALL FLOOR HELPERS ----
+  function getStallSlotAnchorX(idx, isIsland) {
+    if (isIsland) return [12, 31, 50, 69, 88][idx] ?? 50;
+    return [18, 39, 61, 82][idx] ?? 50;
+  }
+
+  function syncStallProximityDom() {
+    if (!sceneState.stallStageEl || !sceneState.stallPlayer) return;
+    const isIsland = sceneState.lastShopKey === 'island';
+    const count = isIsland ? 5 : 4;
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < count; i++) {
+      const d = Math.abs(sceneState.stallPlayer.x - getStallSlotAnchorX(i, isIsland));
+      if (d < bestD) { bestD = d; best = i; }
     }
-    return null;
-  }
-
-  function getIslandPropsSafe() {
-    const ic = sceneState.interactiveCtx || {};
-    const c = sceneState.ctx || {};
-    return {
-      garbageBagGroup: ic.garbageBagGroup || c.garbageBagGroup || null,
-      actionDeckMesh: ic.actionDeckMesh || c.actionDeckMesh || null,
-    };
-  }
-
-  function invokeIslandAction(actionType) {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.onIslandAction === 'function') {
-      try { ic.onIslandAction(actionType); } catch (err) {
-        if (typeof console !== 'undefined' && console.warn) console.warn('VdbAAA onIslandAction:', err);
-      }
-      syncBoardOverlays();
+    const nextKey = `${isIsland ? 'hub' : 'slot'}_${best}`;
+    if (sceneState.stallProxKey !== nextKey) {
+      sceneState.stallProxKey = nextKey;
+      sceneState.stallStageEl.querySelectorAll('.is-prox').forEach(n => n.classList.remove('is-prox'));
+      const nodes = sceneState.stallStageEl.querySelectorAll(isIsland ? '.v25-hub-station' : '.v25-platter-slot');
+      if (nodes[best]) nodes[best].classList.add('is-prox');
     }
   }
 
-  function invokeSelectMarket(key) {
-    const ic = sceneState.interactiveCtx;
-    if (!key) return;
-    pulseMarketZoneRing(key);
-    if (ic && typeof ic.onSelectMarket === 'function') {
-      try { ic.onSelectMarket(key); } catch (err) {
-        if (typeof console !== 'undefined' && console.warn) console.warn('VdbAAA onSelectMarket:', err);
-      }
-    }
-    syncBoardOverlays();
+  function updateStallTimerBar(ratio, isUrgent) {
+    if (!sceneState.stallStageEl) return;
+    const fill = sceneState.stallStageEl.querySelector('.v25-stall-timer-fill');
+    if (!fill) return;
+    const r = clamp(typeof ratio === 'number' ? ratio : 1, 0, 1);
+    fill.style.transform = `scaleX(${r.toFixed(4)})`;
+    fill.classList.toggle('is-urgent', !!isUrgent);
   }
 
-  function invokeBuyCard(marketKey, slotIdx) {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.onBuyCard === 'function') {
-      try { ic.onBuyCard(marketKey, slotIdx); } catch (err) {
-        if (typeof console !== 'undefined' && console.warn) console.warn('VdbAAA onBuyCard:', err);
-      }
-      syncBoardOverlays();
-    }
-  }
-
-  function invokeBuyShelf(marketKey) {
-    const ic = sceneState.interactiveCtx;
-    if (ic && typeof ic.onBuyShelf === 'function') {
-      try { ic.onBuyShelf(marketKey); } catch (err) {
-        if (typeof console !== 'undefined' && console.warn) console.warn('VdbAAA onBuyShelf:', err);
-      }
-      syncBoardOverlays();
-    }
-  }
-
-  function buildServiceBell3D(THREE) {
-    const group = new THREE.Group();
-    group.name = 'VdbServiceBell';
-    group.userData.isServiceBell = true;
-
-    const mahoganyMat = new THREE.MeshStandardMaterial({
-      color: 0x2b1108,
-      roughness: 0.30,
-      metalness: 0.16,
-      envMapIntensity: 0.95,
-    });
-    const brassDomeMat = new THREE.MeshStandardMaterial({
-      color: 0xe6bd60,
-      metalness: 0.93,
-      roughness: 0.16,
-      envMapIntensity: 1.38,
-      emissive: new THREE.Color(0x3a2004),
-      emissiveIntensity: 0.10,
-    });
-    const brightGoldMat = new THREE.MeshStandardMaterial({
-      color: 0xf7df9a,
-      metalness: 0.94,
-      roughness: 0.13,
-      envMapIntensity: 1.42,
-      emissive: new THREE.Color(0x452805),
-      emissiveIntensity: 0.08,
-    });
-
-    // Turned dark mahogany circular base
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.58, 0.24, 32), mahoganyMat);
-    base.position.y = 0.12;
-    base.castShadow = true;
-    base.receiveShadow = true;
-    group.add(base);
-
-    // Metallic brass trim collar at base rim
-    const baseRing = new THREE.Mesh(new THREE.TorusGeometry(1.42, 0.052, 10, 32), brightGoldMat);
-    baseRing.rotation.x = Math.PI / 2;
-    baseRing.position.y = 0.24;
-    group.add(baseRing);
-
-    // Classic restaurant service bell dome sculpted via LatheGeometry (r128 compatible)
-    let domeGeo;
-    if (typeof THREE.LatheGeometry === 'function') {
-      const pts = [];
-      const segs = 14;
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs; // 0 = base lip, 1 = top crown
-        const angle = t * (Math.PI * 0.5);
-        const r = Math.max(0.08, Math.cos(angle) * 1.32 + (i === 0 ? 0.06 : 0));
-        const y = 0.24 + Math.sin(angle) * 0.96;
-        pts.push(new THREE.Vector2(r, y));
-      }
-      domeGeo = new THREE.LatheGeometry(pts, 32);
+  function syncStallFloorActors(ctx, gs, shopKey, rivalsHere) {
+    if (!sceneState.stallActorsEl || !gs || !gs.player) return;
+    const p = gs.player;
+    const sprUrl = chefSpriteSrc(p);
+    const homeY = getStallPlayerHomeY();
+    const rivalY = getStallRivalHomeY();
+    if (!sceneState.stallPlayer || sceneState.stallPlayer.id !== String(p.id) || sceneState.stallPlayer.el.parentElement !== sceneState.stallActorsEl) {
+      if (sceneState.stallPlayer?.el) sceneState.stallPlayer.el.remove();
+      sceneState.stallPlayer = createFloorActorDom(sceneState.stallActorsEl, p, true);
+      sceneState.stallPlayer.x = 50;
+      sceneState.stallPlayer.y = homeY;
     } else {
-      domeGeo = new THREE.SphereGeometry(1.30, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.5);
+      if (sceneState.stallPlayer.spriteEl && sceneState.stallPlayer.spriteEl.getAttribute('src') !== sprUrl) {
+        sceneState.stallPlayer.spriteEl.setAttribute('src', sprUrl);
+      }
+      if (!sceneState.stallPlayer.moving && sceneState.stallPlayer.tx === null) {
+        sceneState.stallPlayer.y = homeY;
+      }
     }
-    const dome = new THREE.Mesh(domeGeo, brassDomeMat);
-    if (typeof THREE.LatheGeometry !== 'function') {
-      dome.scale.set(1, 0.74, 1);
-      dome.position.y = 0.24;
+
+    const activeIds = new Set();
+    if (shopKey !== 'island') {
+      (rivalsHere || []).forEach((riv, idx) => {
+        if (!riv) return;
+        const id = String(riv.id);
+        activeIds.add(id);
+        let ra = sceneState.stallRivals.get(id);
+        if (!ra || ra.el.parentElement !== sceneState.stallActorsEl) {
+          ra = createFloorActorDom(sceneState.stallActorsEl, riv, false);
+          ra.x = [26, 50, 74][idx % 3];
+          ra.y = rivalY;
+          sceneState.stallRivals.set(id, ra);
+        } else if (!ra.moving && ra.tx === null) {
+          ra.y = rivalY;
+        }
+        ra.kicked = false;
+      });
     }
-    dome.castShadow = true;
-    group.add(dome);
-
-    // Subtle golden neck highlight ring
-    const crownRing = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.036, 8, 24), brightGoldMat);
-    crownRing.rotation.x = Math.PI / 2;
-    crownRing.position.y = 1.15;
-    group.add(crownRing);
-
-    // Central brass plunger button (animates down/up when rung!)
-    const plungerGroup = new THREE.Group();
-    plungerGroup.position.y = 1.24;
-    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 0.18, 12), brassDomeMat);
-    stem.position.y = 0.04;
-    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.14, 20), brightGoldMat);
-    cap.position.y = 0.16;
-    cap.castShadow = true;
-    plungerGroup.add(stem, cap);
-    group.add(plungerGroup);
-
-    group.traverse(ch => {
-      if (ch && ch.userData) ch.userData.isServiceBell = true;
+    sceneState.stallRivals.forEach((ra, id) => {
+      if (!activeIds.has(id) && !ra.kicked) {
+        ra.el?.remove();
+        sceneState.stallRivals.delete(id);
+      }
     });
-
-    // Positioned directly on the cherry-wood apron where playerDial used to sit
-    group.position.set(9.8, 0.08, 14.2);
-
-    sceneState.serviceBellGroup = group;
-    sceneState.bellPlunger = plungerGroup;
-    sceneState.bellDomeMat = brassDomeMat;
-    return group;
+    ensureActorLoopRunning();
   }
 
-  function hidePlayerDialCompletely(dial) {
-    if (!dial) return;
-    dial.visible = false;
-    if (dial.scale && typeof dial.scale.set === 'function') {
-      dial.scale.set(0.0001, 0.0001, 0.0001);
-    }
-    if (typeof dial.traverse === 'function') {
-      dial.traverse(ch => { if (ch) ch.visible = false; });
-    }
-  }
-
-  function syncServiceBellVisibility() {
-    if (sceneState.playerDial) {
-      hidePlayerDialCompletely(sceneState.playerDial);
-    }
-    let changed = false;
-    if (sceneState.serviceBellGroup) {
-      // Unified Zero Double-Bell Rule (Desktop & Mobile): UI Brass Service Bell is shown during normal play;
-      // 3D VdbServiceBell renders ONLY in Peek 3D mode (when UI chrome is hidden)!
-      const shouldShow = Boolean(sceneState.peekMode);
-      if (sceneState.serviceBellGroup.visible !== shouldShow) {
-        sceneState.serviceBellGroup.visible = shouldShow;
-        changed = true;
+  function dashStallPlayerTo(targetX, carryToken, onArrive) {
+    const fast = prefersReducedMotion() || new URLSearchParams(window.location.search).has('botmode');
+    const sp = sceneState.stallPlayer;
+    const homeY = getStallPlayerHomeY();
+    const carryHtml = carryToken && String(carryToken).startsWith('./')
+      ? `<img class="v25-carry-art" src="${carryToken}" alt="" />`
+      : carryToken ? `<span>${esc(carryToken)}</span>` : '';
+    if (!sp || fast) {
+      if (sp) {
+        sp.x = clamp(targetX, 10, 90);
+        sp.y = homeY;
+        sp.hopPulse = 0.9;
+        if (carryHtml) showFloorCarry(sp, carryHtml, 700);
+        applyFloorActorDom(sp, performance.now());
       }
-    }
-    if (sceneState.rivalTablePropsGroup) {
-      // Zero Double-Card Rule: 3D Rival Table Props show ONLY in Peek 3D mode (normal Desktop shows crisp UI stations on wood flanks)
-      const showRivalProps = Boolean(sceneState.peekMode);
-      if (sceneState.rivalTablePropsGroup.visible !== showRivalProps) {
-        sceneState.rivalTablePropsGroup.visible = showRivalProps;
-        changed = true;
-      }
-    }
-    if (changed && sceneState.ctx && sceneState.ctx.requestRender) {
-      sceneState.ctx.requestRender(2);
-    }
-  }
-
-  function buildRivalStarPuckTexture(THREE, shortName, likes, colorHex) {
-    return makeTex(THREE, (ctx, w, h) => {
-      const cx = w / 2, cy = h / 2, r = w * 0.46;
-      ctx.fillStyle = colorHex || '#d97706';
-      ctx.fillRect(0, 0, w, h);
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fillStyle = '#18110c';
-      ctx.fill();
-      ctx.strokeStyle = '#fde047';
-      ctx.lineWidth = 10;
-      ctx.stroke();
-      ctx.fillStyle = '#fde047';
-      ctx.font = '900 54px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      fitCanvasText(ctx, `⭐${Number(likes) || 0}`, cx, cy - 16, w * 0.78);
-      ctx.fillStyle = '#fef3c7';
-      ctx.font = '800 22px sans-serif';
-      fitCanvasText(ctx, String(shortName || 'ĐỐI THỦ').toUpperCase(), cx, cy + 38, w * 0.74);
-    }, 192, 192);
-  }
-
-  function clearRivalTablePropsMeshes() {
-    const grp = sceneState.rivalTablePropsGroup;
-    if (grp) {
-      while (grp.children.length > 0) {
-        grp.remove(grp.children[grp.children.length - 1]);
-      }
-    }
-    if (sceneState.rivalPropsTextures.length) {
-      sceneState.rivalPropsTextures.forEach(t => { try { t.dispose(); } catch (_) {} });
-      sceneState.rivalPropsTextures = [];
-    }
-  }
-
-  function syncRivalTableProps(rivalsList) {
-    if (Array.isArray(rivalsList)) {
-      sceneState.lastRivalsList = rivalsList.map(r => {
-        if (!r || typeof r !== 'object') return null;
-        const meta = CHEF_FALLBACK_META[r.id] || {};
-        const pantryCount = typeof r.pantryCount === 'number'
-          ? r.pantryCount
-          : (Array.isArray(r.inventory) ? r.inventory.length : 0);
-        const actionCount = typeof r.actionCardCount === 'number'
-          ? r.actionCardCount
-          : (Array.isArray(r.actionCards) ? r.actionCards.length : 0);
-        return {
-          id: String(r.id || ''),
-          short: String(r.short || r.name || meta.name || r.id || 'Đối thủ'),
-          likes: Math.max(0, Math.round(Number(r.likes) || 0)),
-          colorHex: String(r.colorHex || meta.colorHex || '#f59e0b'),
-          pantryCount: clamp(Math.round(pantryCount), 0, 8),
-          actionCount: clamp(Math.round(actionCount), 0, 6),
-        };
-      }).filter(Boolean);
-    }
-
-    const ctx = sceneState.ctx;
-    const grp = sceneState.rivalTablePropsGroup;
-    if (!ctx || !ctx.THREE || !grp) return;
-
-    const list = sceneState.lastRivalsList || [];
-    const sig = list.map(r => `${r.id}:${r.short}:${r.likes}:${r.colorHex}:${r.pantryCount}:${r.actionCount}`).join('|');
-    if (sig === sceneState.rivalPropsSig) {
-      syncServiceBellVisibility();
+      if (typeof onArrive === 'function') onArrive();
       return;
     }
-    sceneState.rivalPropsSig = sig;
-    clearRivalTablePropsMeshes();
+    sp.tx = clamp(targetX, 10, 90);
+    sp.ty = homeY;
+    sp.speed = 145;
+    sp.onArrive = () => {
+      sp.hopPulse = 1.0;
+      if (carryHtml) showFloorCarry(sp, carryHtml, 850);
+      if (typeof onArrive === 'function') onArrive();
+    };
+    ensureActorLoopRunning();
+  }
 
-    if (!list.length) {
-      syncServiceBellVisibility();
+  function triggerStallProximityAction() {
+    if (!sceneState.stallStageEl || !sceneState.stallPlayer) return;
+    const isIsland = sceneState.lastShopKey === 'island';
+    const sp = sceneState.stallPlayer;
+    if (isIsland) {
+      const hubs = ['dispose1', 'upgrade', 'action', 'choc', 'dumpster'];
+      let best = 0, bestD = Infinity;
+      for (let i = 0; i < hubs.length; i++) {
+        const d = Math.abs(sp.x - getStallSlotAnchorX(i, true));
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      const btn = sceneState.stallStageEl.querySelector(`[data-hub="${hubs[best]}"]`);
+      if (btn && !btn.disabled) btn.click();
       return;
     }
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const d = Math.abs(sp.x - getStallSlotAnchorX(i, false));
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    const sel = best === 3 ? '.v25-buy-pill[data-slot-action="shelf"]' : `.v25-buy-pill[data-slot-idx="${best}"]`;
+    const btn = sceneState.stallStageEl.querySelector(sel);
+    if (btn && !btn.disabled) btn.click();
+  }
 
-    const { THREE } = ctx;
-    const bcz = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
+  function telegraphRivalIntent(chefId, slotIdx, durationMs, onComplete) {
+    if (sceneState.stageRoot?.dataset?.scene !== 'stall') {
+      if (typeof onComplete === 'function') onComplete();
+      return;
+    }
+    const fast = prefersReducedMotion() || new URLSearchParams(window.location.search).has('botmode');
+    if (fast) {
+      if (typeof onComplete === 'function') onComplete();
+      return;
+    }
+    const id = String(chefId);
+    const ra = sceneState.stallRivals.get(id);
+    if (ra) {
+      ra.tx = getStallSlotAnchorX(slotIdx, false);
+      ra.ty = getStallRivalHomeY();
+      ra.speed = 42;
+      setActorSpeech(ra, '❗ Nhắm mua món này!');
+      ra.el.classList.add('is-alert');
+    }
+    sceneState.stallTelegraphs.set(Number(slotIdx), {
+      chefId: id,
+      slotIdx: Number(slotIdx),
+      elapsedMs: 0,
+      durationMs: Math.max(800, durationMs || 2200),
+      onComplete,
+    });
+    updateTelegraphSlotDom(Number(slotIdx), 0);
+    ensureActorLoopRunning();
+  }
 
-    // Split rivals identically to Desktop Flank UI: 1 -> Right, 2 -> 1L/1R, 3 -> 2L/1R, 4..7 -> ceil(N/2)L / floor(N/2)R
-    let leftList = [];
-    let rightList = [];
-    if (list.length === 1) {
-      rightList = [list[0]];
-    } else {
-      const leftCount = Math.ceil(list.length / 2);
-      leftList = list.slice(0, leftCount);
-      rightList = list.slice(leftCount);
+  function cancelRivalTelegraph(slotIdx) {
+    const t = sceneState.stallTelegraphs.get(Number(slotIdx));
+    if (!t) return;
+    sceneState.stallTelegraphs.delete(Number(slotIdx));
+    const ra = sceneState.stallRivals.get(t.chefId);
+    if (ra) {
+      setActorSpeech(ra, '');
+      ra.el.classList.remove('is-alert');
+    }
+    clearTelegraphSlotDom(Number(slotIdx));
+  }
+
+  function clearAllRivalTelegraphs() {
+    sceneState.stallTelegraphs.forEach((t) => {
+      const ra = sceneState.stallRivals.get(t.chefId);
+      if (ra) {
+        setActorSpeech(ra, '');
+        ra.el.classList.remove('is-alert');
+      }
+      clearTelegraphSlotDom(t.slotIdx);
+    });
+    sceneState.stallTelegraphs.clear();
+  }
+
+  function updateTelegraphSlotDom(slotIdx, pct) {
+    if (!sceneState.stallStageEl) return;
+    const slotEl = sceneState.stallStageEl.querySelector(`.v25-platter-slot[data-slot-idx="${slotIdx}"]`);
+    if (!slotEl) return;
+    slotEl.classList.add('is-telegraphed');
+    let bar = slotEl.querySelector('.v25-telegraph-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'v25-telegraph-bar';
+      bar.innerHTML = `<span class="v25-telegraph-lbl">⚠️ ĐỐI THỦ SẮP MUA!</span><div class="v25-telegraph-track"><div class="v25-telegraph-fill"></div></div>`;
+      slotEl.prepend(bar);
+    }
+    const fill = bar.querySelector('.v25-telegraph-fill');
+    if (fill) fill.style.width = Math.min(100, Math.round(pct * 100)) + '%';
+  }
+
+  function clearTelegraphSlotDom(slotIdx) {
+    if (!sceneState.stallStageEl) return;
+    const slotEl = sceneState.stallStageEl.querySelector(`.v25-platter-slot[data-slot-idx="${slotIdx}"]`);
+    if (!slotEl) return;
+    slotEl.classList.remove('is-telegraphed');
+    slotEl.querySelector('.v25-telegraph-bar')?.remove();
+  }
+
+  function kickRivalFromStall(chefId) {
+    const ra = sceneState.stallRivals.get(String(chefId));
+    if (!ra) return;
+    ra.kicked = true;
+    ra.tx = 115;
+    ra.ty = 38;
+    ra.speed = 110;
+    setActorSpeech(ra, 'Á!! Bị Đuổi Chợ! 💨');
+    ra.onArrive = () => {
+      ra.el?.remove();
+      sceneState.stallRivals.delete(String(chefId));
+    };
+    ensureActorLoopRunning();
+  }
+
+  // ---- PHASE 3 OVERCOOKED PLAYABLE INDOCHINE KITCHEN ARENA ----
+  function resetKitchenWoks(maxCook) {
+    const count = maxCook >= 2 ? 2 : 1;
+    sceneState.kitchenWoks = [];
+    for (let i = 0; i < count; i++) {
+      sceneState.kitchenWoks.push({
+        idx: i,
+        status: 'idle', // 'idle' | 'loading' | 'cooking' | 'ready' | 'serving'
+        rec: null,
+        useAddon: false,
+        progress: 0,
+        durationMs: 2200,
+        tossFlash: 0,
+      });
+    }
+  }
+
+  function clearWokForRecipe(recId) {
+    if (!recId) return;
+    sceneState.kitchenWoks.forEach(w => {
+      if (w.status !== 'idle' && w.rec && w.rec.id === recId) {
+        w.status = 'idle';
+        w.rec = null;
+        w.useAddon = false;
+        w.progress = 0;
+      }
+    });
+  }
+
+  function resetKitchenState() {
+    sceneState.kitchenDayKey = '';
+    sceneState.kitchenWoks = [];
+    if (sceneState.kitchenPlayer) {
+      sceneState.kitchenPlayer.tx = null;
+      sceneState.kitchenPlayer.ty = null;
+      sceneState.kitchenPlayer.onArrive = null;
+      showFloorCarry(sceneState.kitchenPlayer, '', 0);
+    }
+  }
+
+  function ensureKitchenStateForDay(gs, maxCook) {
+    const key = `${gs.day || 1}_${gs.player?.id || 'p'}`;
+    const want = maxCook >= 2 ? 2 : 1;
+    if (sceneState.kitchenDayKey !== key || sceneState.kitchenWoks.length === 0) {
+      sceneState.kitchenDayKey = key;
+      resetKitchenWoks(want);
+      if (sceneState.kitchenPlayer) {
+        sceneState.kitchenPlayer.x = 46;
+        sceneState.kitchenPlayer.y = 85;
+        sceneState.kitchenPlayer.tx = null;
+        sceneState.kitchenPlayer.ty = null;
+        sceneState.kitchenPlayer.onArrive = null;
+        showFloorCarry(sceneState.kitchenPlayer, '', 0);
+      }
+    } else if (sceneState.kitchenWoks.length < want) {
+      while (sceneState.kitchenWoks.length < want) {
+        sceneState.kitchenWoks.push({ idx: sceneState.kitchenWoks.length, status: 'idle', rec: null, useAddon: false, progress: 0, durationMs: 2200, tossFlash: 0 });
+      }
+    } else if (sceneState.kitchenWoks.length > want) {
+      sceneState.kitchenWoks = sceneState.kitchenWoks.slice(0, want);
+      sceneState.kitchenWoks.forEach((w, idx) => { w.idx = idx; });
+    }
+  }
+
+  function settlePendingKitchenWalk() {
+    const kp = sceneState.kitchenPlayer;
+    if (!kp) return;
+    if (typeof kp.onArrive === 'function') {
+      const cb = kp.onArrive;
+      kp.onArrive = null;
+      kp.tx = null;
+      kp.ty = null;
+      kp.moving = false;
+      cb();
+    } else if (kp.carryEl && kp.carryUntil === 0 && kp.carryEl.style.display !== 'none') {
+      showFloorCarry(kp, '', 0);
+    }
+  }
+
+  function getActiveWokCount() {
+    return sceneState.kitchenWoks.filter(w => w.status !== 'idle').length;
+  }
+
+  function hasActiveWoks() {
+    return getActiveWokCount() > 0;
+  }
+
+  function isRecipeOnWok(recId) {
+    return sceneState.kitchenWoks.some(w => w.status !== 'idle' && w.rec && w.rec.id === recId);
+  }
+
+  function canStartRecipeOnWok(ctx, p, rec) {
+    const maxCook = typeof ctx.getCookLimit === 'function' ? ctx.getCookLimit(p) : 1;
+    if ((p.cookedToday || 0) + getActiveWokCount() >= maxCook) return false;
+    if (isRecipeOnWok(rec.id)) return false;
+    const activeRecs = sceneState.kitchenWoks.filter(w => w.status !== 'idle' && w.rec).map(w => w.rec);
+    if (activeRecs.length > 0 && typeof ctx.canCookCombined === 'function') {
+      return ctx.canCookCombined(p, [...activeRecs, rec]);
+    }
+    return typeof ctx.canChefCook === 'function' ? ctx.canChefCook(p, rec) : false;
+  }
+
+  function startRecipeOnWok(ctx, gs, rec, useAddon) {
+    // Finish any in-flight load/serve walk cleanly before starting the next walk (zero dropped callbacks!)
+    settlePendingKitchenWalk();
+    const p = gs.player;
+    if (!canStartRecipeOnWok(ctx, p, rec)) {
+      if (hasActiveWoks() && (p.cookedToday || 0) + getActiveWokCount() >= (ctx.getCookLimit ? ctx.getCookLimit(p) : 1)) {
+        audioAPI.play('error');
+      }
+      return false;
+    }
+    const freeWok = sceneState.kitchenWoks.find(w => w.status === 'idle');
+    if (!freeWok) return false;
+
+    const fast = prefersReducedMotion() || new URLSearchParams(window.location.search).has('botmode');
+    if (fast) {
+      if (typeof ctx.onCookRecipe === 'function') ctx.onCookRecipe(rec, useAddon);
+      return true;
     }
 
-    // Shared lightweight geometries & materials
-    const matGeo = new THREE.BoxGeometry(4.6, 0.07, 2.5);
-    const rimGeo = new THREE.BoxGeometry(4.74, 0.05, 2.64);
-    const puckGeo = new THREE.CylinderGeometry(0.62, 0.68, 0.22, 20);
-    const cardGeo = new THREE.BoxGeometry(0.64, 0.045, 0.88);
+    // Reserve wok IMMEDIATELY as 'loading' so rapid clicks or Double Cooktop never double-assign or double-spend!
+    freeWok.status = 'loading';
+    freeWok.rec = rec;
+    freeWok.useAddon = !!useAddon;
+    freeWok.progress = 0;
+    freeWok.durationMs = 2200;
 
-    const woodPadMat = new THREE.MeshStandardMaterial({ color: 0x1a0c06, roughness: 0.62, metalness: 0.05, envMapIntensity: 0.35 });
-    const creamCardMat = new THREE.MeshStandardMaterial({ color: 0xf9f1df, roughness: 0.44 });
-    const purpleCardMat = new THREE.MeshStandardMaterial({ color: 0x3b1566, roughness: 0.36, metalness: 0.18 });
-    const goldEdgeMat = new THREE.MeshStandardMaterial({ color: 0xdcb35c, roughness: 0.22, metalness: 0.86, envMapIntensity: 1.25 });
-
-    const buildFlank = (flankRivals, isLeft) => {
-      const n = flankRivals.length;
-      if (!n) return;
-      const xPos = isLeft ? -21.8 : 21.8;
-      const rotY = isLeft ? (Math.PI / 2) : (-Math.PI / 2);
-      const spacing = n >= 4 ? 5.1 : (n === 3 ? 6.2 : 7.8);
-      const startZ = bcz - ((n - 1) * spacing) * 0.5;
-
-      flankRivals.forEach((rv, idx) => {
-        const seat = new THREE.Group();
-        seat.position.set(xPos, 0.02, startZ + idx * spacing);
-        seat.rotation.y = rotY;
-        seat.userData.isDecorative = true;
-
-        const accentColor = new THREE.Color(rv.colorHex || '#f59e0b');
-        const accentMat = new THREE.MeshStandardMaterial({ color: accentColor, roughness: 0.4, metalness: 0.25 });
-
-        const rim = new THREE.Mesh(rimGeo, accentMat);
-        rim.position.y = 0.025;
-        const pad = new THREE.Mesh(matGeo, woodPadMat);
-        pad.position.y = 0.045;
-        pad.receiveShadow = true;
-        seat.add(rim, pad);
-
-        // Chef Star Puck (left side of pad)
-        const puckTex = buildRivalStarPuckTexture(THREE, rv.short, rv.likes, rv.colorHex);
-        sceneState.rivalPropsTextures.push(puckTex);
-        const puckTopMat = new THREE.MeshStandardMaterial({ map: puckTex, roughness: 0.35 });
-        const puck = new THREE.Mesh(puckGeo, [accentMat, puckTopMat, accentMat]);
-        puck.position.set(-1.55, 0.18, 0);
-        puck.castShadow = true;
-        seat.add(puck);
-
-        // Mini Face-up Cream Pantry Cards spread
-        const pCount = Math.min(5, rv.pantryCount);
-        for (let c = 0; c < pCount; c++) {
-          const card = new THREE.Mesh(cardGeo, creamCardMat);
-          const cx = -0.45 + c * 0.44;
-          const cz = -0.34 + (c % 2 === 0 ? -0.05 : 0.06);
-          card.position.set(cx, 0.10 + c * 0.012, cz);
-          card.rotation.y = (c - (pCount - 1) * 0.5) * 0.07;
-          card.castShadow = true;
-          seat.add(card);
-        }
-
-        // Mini Face-down Royal-Purple/Gold Action Cards fanned on lower-right corner
-        const aCount = Math.min(3, rv.actionCount);
-        for (let a = 0; a < aCount; a++) {
-          const aCard = new THREE.Mesh(cardGeo, [
-            goldEdgeMat, goldEdgeMat, purpleCardMat, purpleCardMat, goldEdgeMat, goldEdgeMat,
-          ]);
-          aCard.position.set(1.25 + a * 0.24, 0.11 + a * 0.035, 0.42 - a * 0.05);
-          aCard.rotation.y = -0.14 + a * 0.14;
-          aCard.castShadow = true;
-          seat.add(aCard);
-        }
-
-        grp.add(seat);
-      });
+    const wokX = sceneState.kitchenWoks.length > 1 ? (freeWok.idx === 0 ? 54 : 68) : 60;
+    const kp = sceneState.kitchenPlayer;
+    const placeOnWok = () => {
+      if (freeWok.status !== 'loading') return;
+      freeWok.status = 'cooking';
+      freeWok.progress = 0.04;
+      freeWok.tossFlash = 1.0;
+      audioAPI.play('cook');
+      if (kp) {
+        kp.hopPulse = 1.0;
+        setActorSpeech(kp, '🔥 Xào nóng! Chạm chảo để Xóc!');
+        showFloorCarry(kp, '', 0);
+      }
+      renderKitchenScene(ctx, gs);
+      ensureActorLoopRunning();
     };
 
-    buildFlank(leftList, true);
-    buildFlank(rightList, false);
-    syncServiceBellVisibility();
-    if (ctx.requestRender) ctx.requestRender(2);
+    if (kp) {
+      showFloorCarry(kp, `<span>🧺</span>`, 0);
+      setActorSpeech(kp, `Bưng đồ lên chảo! 🏃`);
+      kp.tx = wokX;
+      kp.ty = 85;
+      kp.speed = 145;
+      kp.onArrive = placeOnWok;
+      renderKitchenScene(ctx, gs);
+      ensureActorLoopRunning();
+    } else {
+      placeOnWok();
+    }
+    return true;
   }
 
-  function ringServiceBell(originEl) {
-    // 1. Tactile brass bell audio + light haptic pulse
-    audioAPI.play('bell');
-    audioAPI.vibrate(22);
-
-    // 2. Golden concentric DOM ripple centered on originEl (if provided)
-    if (originEl) {
-      bellRipple(originEl);
+  function tossWok(wokIdx) {
+    const w = sceneState.kitchenWoks[wokIdx];
+    if (!w) return;
+    if (w.status === 'loading') {
+      settlePendingKitchenWalk();
+      if (w.status !== 'cooking') return;
     }
-
-    // 3. 3D plunger squash + dome golden shimmer if 3D bell is visible
-    const bell = sceneState.serviceBellGroup;
-    const plunger = sceneState.bellPlunger;
-    const domeMat = sceneState.bellDomeMat;
-    if (bell && bell.visible && plunger && !prefersReducedMotion()) {
-      const seq = ++sceneState.bellAnimSeq;
-      const baseY = 1.24;
-      const t0 = performance.now();
-      const dur = 280;
-
-      function step(now) {
-        if (seq !== sceneState.bellAnimSeq) return;
-        const t = clamp((now - t0) / dur, 0, 1);
-        const squash = Math.sin(t * Math.PI);
-        plunger.position.y = baseY - squash * 0.13;
-        if (domeMat) {
-          domeMat.emissiveIntensity = 0.12 + squash * 0.52;
-        }
-        if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(1);
-        if (t < 1) {
-          requestAnimationFrame(step);
-        } else {
-          plunger.position.y = baseY;
-          if (domeMat) domeMat.emissiveIntensity = 0.12;
-          if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(2);
-        }
-      }
-      requestAnimationFrame(step);
+    if (w.status !== 'cooking') return;
+    w.progress = Math.min(1, w.progress + 0.34);
+    w.tossFlash = 1.0;
+    audioAPI.play('hop');
+    const kp = sceneState.kitchenPlayer;
+    if (kp && !kp.onArrive) {
+      const wokX = sceneState.kitchenWoks.length > 1 ? (wokIdx === 0 ? 54 : 68) : 60;
+      kp.tx = wokX;
+      kp.ty = 85;
+      kp.speed = 95;
+      kp.hopPulse = 1.0;
+      setActorSpeech(kp, '🔥 XÓC CHẢO! XÈO XÈO!');
+    }
+    if (w.progress >= 1) {
+      completeWokCooking(w);
+    } else {
+      updateWokProgressDom(w);
     }
   }
 
-  function measureOpenStage() {
-    const vw = HAS_DOM ? Math.max(1, window.innerWidth) : 1280;
-    const vh = HAS_DOM ? Math.max(1, window.innerHeight) : 800;
-    const isMobile = vw < 768;
-    let topPx = 56;
-    let bottomPx = vh;
-    let leftPx = 0;
-    let rightPx = vw;
-    let deckHeight = 0;
-
-    if (HAS_DOM) {
-      // 1. Measure #hud-top-chrome (contains header, #daily-event-banner, and top #desktop-delivery-strip.open) & header
-      const topChrome = document.getElementById('hud-top-chrome');
-      if (topChrome) {
-        const r = topChrome.getBoundingClientRect();
-        if (r.height > 0 && r.bottom > topPx) topPx = r.bottom;
-      }
-      const hdr = document.querySelector('header');
-      if (hdr) {
-        const r = hdr.getBoundingClientRect();
-        if (r.height > 0 && r.bottom > topPx) topPx = r.bottom;
-      }
-      // Automatically measure any visible top strip inside .hud-layer (daily event strip, status pill, etc.)
-      const hudLayer = document.querySelector('.hud-layer');
-      if (hudLayer) {
-        const kids = hudLayer.children;
-        for (let i = 0; i < kids.length; i++) {
-          const el = kids[i];
-          if (!el || el.id === 'hud-main-deck' || el.id === 'tabletop-player-zone'
-            || el.id === 'tt-rivals-left' || el.id === 'tt-rivals-right'
-            || el.id === 'hud-canvas-flanks' || el.tagName === 'FOOTER') continue;
-          if (el.classList.contains('hidden')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.height > 4 && r.top < vh * 0.35 && r.bottom < vh * 0.45 && r.bottom > topPx) {
-            topPx = r.bottom;
-          }
-        }
-      }
-
-      const isPeekHidden = document.body && document.body.classList.contains('rr-peek-3d');
-      if (!isPeekHidden) {
-        // Measure both #hud-main-deck and #tabletop-player-zone so borderless Desktop cards & bell are respected cleanly
-        const bottomEls = [
-          document.getElementById('hud-main-deck'),
-          document.getElementById('tabletop-player-zone'),
-        ];
-        bottomEls.forEach(el => {
-          if (!el) return;
-          const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-          if (el.style.display === 'none' || (cs && cs.display === 'none')) return;
-          const r = el.getBoundingClientRect();
-          if (r.height > 20 && r.top > topPx + 30 && r.top < vh) {
-            if (r.top < bottomPx) bottomPx = r.top;
-            if (r.height > deckHeight) deckHeight = r.height;
-          }
-        });
-
-        // Measure Open-Wood Left & Right Rival Flanks (#tt-rivals-left / #tt-rivals-right)
-        const leftFlank = document.getElementById('tt-rivals-left');
-        if (leftFlank && !leftFlank.classList.contains('hidden') && leftFlank.children.length > 0) {
-          const cs = window.getComputedStyle ? window.getComputedStyle(leftFlank) : null;
-          if (leftFlank.style.display !== 'none' && (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden'))) {
-            const r = leftFlank.getBoundingClientRect();
-            if (r.width > 20 && r.height > 20 && r.right < vw * 0.45) {
-              leftPx = Math.max(0, Math.ceil(r.right));
-            }
-          }
-        }
-        const rightFlank = document.getElementById('tt-rivals-right');
-        if (rightFlank && !rightFlank.classList.contains('hidden') && rightFlank.children.length > 0) {
-          const cs = window.getComputedStyle ? window.getComputedStyle(rightFlank) : null;
-          if (rightFlank.style.display !== 'none' && (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden'))) {
-            const r = rightFlank.getBoundingClientRect();
-            if (r.width > 20 && r.height > 20 && r.left > vw * 0.55) {
-              rightPx = Math.min(vw, Math.floor(r.left));
-            }
-          }
-        }
-        if (rightPx - leftPx < 240) {
-          leftPx = 0;
-          rightPx = vw;
-        }
-      }
-
-      // 2. Defensively measure floating / top-chrome banners so 3D pills NEVER collide with them
-      const obstacleIds = [
-        'tt-rivals-top-strip',
-        'desktop-delivery-strip',
-        'contested-market-alert',
-        'coachmark-banner',
-        'resume-save-banner',
-      ];
-      obstacleIds.forEach(id => {
-        const el = document.getElementById(id);
-        if (!el || el.classList.contains('hidden')) return;
-        const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-        if (el.style.display === 'none' || (cs && (cs.display === 'none' || cs.visibility === 'hidden'))) return;
-        const r = el.getBoundingClientRect();
-        if (r.height < 6 || r.width < 10) return;
-        const midY = r.top + r.height * 0.5;
-        if (midY < vh * 0.48) {
-          topPx = Math.max(topPx, r.bottom + 4);
-        } else if (midY > vh * 0.52) {
-          bottomPx = Math.min(bottomPx, r.top - 4);
-        }
-      });
-
-      // 3. Respect Online #hpvn-turn or #hpvn-solo bottom bar if visible
-      ['hpvn-turn', 'hpvn-solo'].forEach(barId => {
-        const bar = document.getElementById(barId);
-        if (bar && bar.style.display && bar.style.display !== 'none') {
-          const r = bar.getBoundingClientRect();
-          if (r.height > 10 && r.top > topPx + 30 && r.top < bottomPx) {
-            bottomPx = r.top;
-          }
-        }
-      });
-    }
-
-    const openH = Math.max(70, bottomPx - topPx);
-    const centerPx = topPx + openH * 0.5;
-    const ndcY = 1 - (2 * centerPx) / vh;
-    const openW = Math.max(240, rightPx - leftPx);
-    const centerX = leftPx + openW * 0.5;
-    // Open-Wood Tabletop Player Zone (~115–175px) stays in full open-tabletop mode; tall Mat Drawer (>210px) uses drawer framing
-    const isSlimDesktop = !isMobile && deckHeight < 210;
-    return { vw, vh, isMobile, isSlimDesktop, deckHeight, topPx, bottomPx, openH, centerPx, ndcY, leftPx, rightPx, openW, centerX };
+  function completeWokCooking(w) {
+    if (!w || w.status !== 'cooking') return;
+    w.progress = 1;
+    w.status = 'ready';
+    audioAPI.play('coin');
+    const kp = sceneState.kitchenPlayer;
+    if (kp) setActorSpeech(kp, '🔔 Chín rồi! Bưng ra quầy!');
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+    if (ctx && gs) renderKitchenScene(ctx, gs);
   }
 
-  function buildMarketInteractiveZones(THREE, rootGroup, boardHeight, boardCenterZ) {
-    if (sceneState.marketHitMeshes.length > 0) return;
+  function serveWokDish(wokIdx) {
+    // Settle any previous walk first so serving Wok 0 then Wok 1 rapidly NEVER drops Wok 0!
+    settlePendingKitchenWalk();
+    const w = sceneState.kitchenWoks[wokIdx];
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+    if (!w || w.status !== 'ready' || !w.rec || !ctx || !gs) return false;
+    const rec = w.rec;
+    const useAddon = w.useAddon;
+    const dishImg = dishImageSrc(rec);
 
-    const specs = getMarketZoneSpecs(boardHeight, boardCenterZ);
-    const zonesContainer = new THREE.Group();
-    zonesContainer.name = 'VdbMarketInteractiveZones';
-    zonesContainer.userData.isDecorative = true;
+    // Keep w.rec & mark 'serving' until actually served so flushReadyWoks() can NEVER lose an in-flight dish!
+    w.status = 'serving';
 
-    const hitMat = new THREE.MeshBasicMaterial({
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      colorWrite: false,
+    const finishServe = () => {
+      if (w.status !== 'serving') return;
+      w.status = 'idle';
+      w.rec = null;
+      w.useAddon = false;
+      w.progress = 0;
+      sceneState.kitchenPassFlash = 1.0;
+      audioAPI.play('bell');
+      if (sceneState.kitchenPlayer) {
+        sceneState.kitchenPlayer.hopPulse = 1.0;
+        showFloorCarry(sceneState.kitchenPlayer, '', 0);
+        setActorSpeech(sceneState.kitchenPlayer, '🔔 RA MÓN NÓNG HỔI! ⭐');
+      }
+      if (typeof ctx.onCookRecipe === 'function') ctx.onCookRecipe(rec, useAddon);
+    };
+
+    const kp = sceneState.kitchenPlayer;
+    const fast = prefersReducedMotion() || new URLSearchParams(window.location.search).has('botmode');
+    if (kp && !fast) {
+      showFloorCarry(kp, `<img class="v25-carry-plate" src="${dishImg}" alt=""/>`, 0);
+      setActorSpeech(kp, '🍽️ Ra món ngay!!');
+      kp.tx = 85;
+      kp.ty = 85;
+      kp.speed = 145;
+      kp.onArrive = finishServe;
+      renderKitchenScene(ctx, gs);
+      ensureActorLoopRunning();
+    } else {
+      finishServe();
+    }
+    return true;
+  }
+
+  function flushReadyWoks() {
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+    if (!ctx || !gs) return 0;
+    if (sceneState.kitchenPlayer) {
+      sceneState.kitchenPlayer.onArrive = null;
+      sceneState.kitchenPlayer.tx = null;
+      sceneState.kitchenPlayer.ty = null;
+      showFloorCarry(sceneState.kitchenPlayer, '', 0);
+    }
+    let served = 0;
+    sceneState.kitchenWoks.forEach(w => {
+      if (w.status !== 'idle' && w.rec) {
+        const rec = w.rec;
+        const useAddon = w.useAddon;
+        w.status = 'idle';
+        w.rec = null;
+        w.useAddon = false;
+        w.progress = 0;
+        if (typeof ctx.onCookRecipe === 'function') {
+          ctx.onCookRecipe(rec, useAddon);
+          served++;
+        }
+      }
     });
-
-    Object.keys(specs).forEach(key => {
-      const sp = specs[key];
-      const hitMeshes = [];
-
-      // Main invisible raycast hit volume covering the zone
-      const mainHit = new THREE.Mesh(new THREE.BoxGeometry(sp.w, sp.h, sp.d), hitMat);
-      mainHit.position.set(sp.cx, boardHeight + sp.h * 0.5, sp.cz);
-      mainHit.userData.marketKey = key;
-      mainHit.userData.isMarketHit = true;
-      zonesContainer.add(mainHit);
-      hitMeshes.push(mainHit);
-      sceneState.marketHitMeshes.push(mainHit);
-
-      // Extra vertical hit box over the Chợ Bến Thành Clock Tower so clicking the tower selects Island
-      if (sp.towerHit) {
-        const th = sp.towerHit;
-        const towerHit = new THREE.Mesh(new THREE.BoxGeometry(th.w, th.h, th.d), hitMat);
-        towerHit.position.set(th.x, th.y, th.z);
-        towerHit.userData.marketKey = key;
-        towerHit.userData.isMarketHit = true;
-        zonesContainer.add(towerHit);
-        hitMeshes.push(towerHit);
-        sceneState.marketHitMeshes.push(towerHit);
-      }
-
-      // Glowing perimeter frame + subtle floor wash + 4 corner beacon posts
-      const ringGroup = new THREE.Group();
-      ringGroup.position.set(sp.cx, boardHeight + 0.045, sp.cz);
-      ringGroup.userData.isDecorative = true;
-
-      const frameMat = new THREE.MeshBasicMaterial({
-        color: sp.color,
-        transparent: true,
-        opacity: 0.22,
-        depthWrite: false,
-      });
-      const floorMat = new THREE.MeshBasicMaterial({
-        color: sp.color,
-        transparent: true,
-        opacity: 0.0,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-
-      const barT = 0.14;
-      const barH = 0.045;
-      const barN = new THREE.Mesh(new THREE.BoxGeometry(sp.w + barT, barH, barT), frameMat);
-      barN.position.set(0, 0.01, -sp.d / 2);
-      const barS = new THREE.Mesh(new THREE.BoxGeometry(sp.w + barT, barH, barT), frameMat);
-      barS.position.set(0, 0.01, sp.d / 2);
-      const barW = new THREE.Mesh(new THREE.BoxGeometry(barT, barH, sp.d), frameMat);
-      barW.position.set(-sp.w / 2, 0.01, 0);
-      const barE = new THREE.Mesh(new THREE.BoxGeometry(barT, barH, sp.d), frameMat);
-      barE.position.set(sp.w / 2, 0.01, 0);
-
-      const floorWash = new THREE.Mesh(new THREE.PlaneGeometry(sp.w - 0.14, sp.d - 0.14), floorMat);
-      floorWash.rotation.x = -Math.PI / 2;
-      floorWash.position.y = -0.02;
-
-      const beaconGroup = new THREE.Group();
-      const postGeo = new THREE.CylinderGeometry(0.06, 0.09, 0.42, 8);
-      const beaconMat = new THREE.MeshBasicMaterial({
-        color: 0xfde047,
-        transparent: true,
-        opacity: 0.92,
-        depthWrite: false,
-      });
-      [
-        [-sp.w / 2, -sp.d / 2],
-        [ sp.w / 2, -sp.d / 2],
-        [-sp.w / 2,  sp.d / 2],
-        [ sp.w / 2,  sp.d / 2],
-      ].forEach(([cx, cz]) => {
-        const post = new THREE.Mesh(postGeo, beaconMat);
-        post.position.set(cx, 0.22, cz);
-        beaconGroup.add(post);
-      });
-      beaconGroup.visible = false;
-
-      ringGroup.add(barN, barS, barW, barE, floorWash, beaconGroup);
-      zonesContainer.add(ringGroup);
-
-      sceneState.marketZones[key] = {
-        key,
-        meta: sp,
-        hitMeshes,
-        ringGroup,
-        frameMat,
-        floorMat,
-        beaconGroup,
-        beaconMat,
-        badgeAnchor: new THREE.Vector3(sp.bx, sp.by, sp.bz),
-        pulseSeq: 0,
-      };
-    });
-
-    rootGroup.add(zonesContainer);
+    return served;
   }
 
-  function pulseMarketZoneRing(key) {
-    const zone = sceneState.marketZones[key];
-    if (!zone || !zone.ringGroup || prefersReducedMotion()) return;
-    const seq = ++zone.pulseSeq;
-    const t0 = performance.now();
-    const dur = 280;
-    function step(now) {
-      if (seq !== zone.pulseSeq) return;
-      const t = clamp((now - t0) / dur, 0, 1);
-      const bump = Math.sin(t * Math.PI) * 0.048;
-      zone.ringGroup.scale.set(1 + bump, 1 + bump * 2.5, 1 + bump);
-      if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(1);
-      if (t < 1) requestAnimationFrame(step);
-      else {
-        zone.ringGroup.scale.set(1, 1, 1);
-        if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(2);
-      }
+  function triggerKitchenProximityAction() {
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
+    if (!ctx || !gs || !gs.player) return;
+    // Priority 1: serve any ready wok
+    const readyWok = sceneState.kitchenWoks.find(w => w.status === 'ready');
+    if (readyWok) { serveWokDish(readyWok.idx); return; }
+    // Priority 2: toss any sizzling wok
+    const cookWok = sceneState.kitchenWoks.find(w => w.status === 'cooking');
+    if (cookWok) { tossWok(cookWok.idx); return; }
+    // Priority 3: start first ready dish on Prep Table
+    const p = gs.player;
+    const readyRec = (p.activeRecipes || []).find(r => canStartRecipeOnWok(ctx, p, r));
+    if (readyRec) {
+      const addon = typeof ctx.eligibleAddonFor === 'function' ? ctx.eligibleAddonFor(p, readyRec) : null;
+      const useAddon = !!addon && !!(ctx.getAddonFlag && ctx.getAddonFlag(readyRec.id, !!addon));
+      startRecipeOnWok(ctx, gs, readyRec, useAddon);
     }
-    requestAnimationFrame(step);
   }
 
-  function updateMarketGlowRings() {
-    const phase = getPhaseSafe();
-    const selectedDest = getSelectedDestSafe();
-    const currentLoc = getCurrentLocationSafe();
-    const hoveredKey = sceneState.hoveredMarketKey;
-    const modalOpen = isModalOpenSafe();
+  function updateWokProgressDom(w) {
+    if (!sceneState.kitchenStageEl) return;
+    const el = sceneState.kitchenStageEl.querySelector(`.v25-wok-station[data-wok-idx="${w.idx}"]`);
+    if (!el) return;
+    const fill = el.querySelector('.v25-wok-prog-fill');
+    if (fill) fill.style.width = Math.min(100, Math.round(w.progress * 100)) + '%';
+    const pct = el.querySelector('.v25-wok-pct');
+    if (pct) pct.textContent = Math.min(100, Math.round(w.progress * 100)) + '%';
+    el.classList.toggle('is-tossing', w.tossFlash > 0.25);
+  }
 
-    Object.keys(sceneState.marketZones).forEach(key => {
-      const z = sceneState.marketZones[key];
-      if (!z) return;
-      const isSelectedP1 = phase === 1 && key === selectedDest;
-      const isActiveP2 = phase === 2 && key === currentLoc;
-      const isHoveredP1 = phase === 1 && !modalOpen && key === hoveredKey;
+  function syncKitchenFloorActor(gs) {
+    if (!sceneState.kitchenActorsEl || !gs || !gs.player) return;
+    const p = gs.player;
+    const sprUrl = chefSpriteSrc(p);
+    if (!sceneState.kitchenPlayer || sceneState.kitchenPlayer.id !== String(p.id) || sceneState.kitchenPlayer.el.parentElement !== sceneState.kitchenActorsEl) {
+      if (sceneState.kitchenPlayer?.el) sceneState.kitchenPlayer.el.remove();
+      sceneState.kitchenPlayer = createFloorActorDom(sceneState.kitchenActorsEl, p, true);
+      sceneState.kitchenPlayer.x = 46;
+      sceneState.kitchenPlayer.y = 85;
+    } else if (sceneState.kitchenPlayer.spriteEl && sceneState.kitchenPlayer.spriteEl.getAttribute('src') !== sprUrl) {
+      sceneState.kitchenPlayer.spriteEl.setAttribute('src', sprUrl);
+    }
+    ensureActorLoopRunning();
+  }
 
-      if (isSelectedP1 || isActiveP2) {
-        z.frameMat.color.setHex(0xfde047);
-        z.frameMat.opacity = 0.96;
-        z.floorMat.color.setHex(0xf59e0b);
-        z.floorMat.opacity = 0.22;
-        z.beaconGroup.visible = true;
-        z.ringGroup.visible = true;
-      } else if (isHoveredP1) {
-        z.frameMat.color.setHex(0xfef08a);
-        z.frameMat.opacity = 0.88;
-        z.floorMat.color.setHex(z.meta.color);
-        z.floorMat.opacity = 0.24;
-        z.beaconGroup.visible = false;
-        z.ringGroup.visible = true;
-      } else if (phase === 1) {
-        z.frameMat.color.setHex(z.meta.color);
-        z.frameMat.opacity = 0.26;
-        z.floorMat.color.setHex(z.meta.color);
-        z.floorMat.opacity = 0.04;
-        z.beaconGroup.visible = false;
-        z.ringGroup.visible = true;
+  function stepStallFrame(dt, nowMs, ctx, gs) {
+    const sp = sceneState.stallPlayer;
+    if (!sp) return;
+    const [vx, vy] = getInputVector();
+    const paused = typeof ctx.isPhase2Paused === 'function' && ctx.isPhase2Paused();
+
+    const homeY = getStallPlayerHomeY();
+    const rivalY = getStallRivalHomeY();
+    if (vx !== 0 || vy !== 0) {
+      sp.tx = null; sp.ty = null; sp.onArrive = null;
+      sp.x = clamp(sp.x + vx * 44 * dt, 10, 90);
+      sp.y = clamp(sp.y + vy * 14 * dt, homeY - 1.4, homeY + 1.4);
+      if (Math.abs(vx) > 0.08) sp.facing = vx < 0 ? -1 : 1;
+      sp.moving = true;
+      sp.walkPhase += dt * 15;
+    } else if (sp.tx !== null) {
+      const dx = sp.tx - sp.x, dy = (sp.ty ?? homeY) - sp.y;
+      const dist = Math.hypot(dx, dy);
+      const step = sp.speed * dt;
+      if (Math.abs(dx) > 0.3) sp.facing = dx < 0 ? -1 : 1;
+      if (dist <= step) {
+        sp.x = sp.tx; sp.y = sp.ty ?? homeY;
+        sp.tx = null; sp.ty = null;
+        sp.moving = false;
+        const cb = sp.onArrive; sp.onArrive = null;
+        if (typeof cb === 'function') cb();
       } else {
-        z.beaconGroup.visible = false;
-        z.ringGroup.visible = false;
+        sp.x += (dx / dist) * step;
+        sp.y += (dy / dist) * step;
+        sp.moving = true;
+        sp.walkPhase += dt * 16;
       }
-    });
-  }
+    } else {
+      sp.moving = false;
+    }
+    if (sp.hopPulse > 0) sp.hopPulse = Math.max(0, sp.hopPulse - dt * 3);
+    applyFloorActorDom(sp, nowMs);
 
-  function setActiveMarketTilt(marketKey) {
-    const ctx = sceneState.ctx;
-    if (!ctx || !ctx.marketMeshes) return;
-    const bh = typeof ctx.boardHeight === 'number' ? ctx.boardHeight : 0.35;
-    const activeKey = (marketKey && marketKey !== 'island') ? marketKey : null;
-    sceneState.activeTiltedMarket = activeKey;
+    // Highlight nearest interactive slot for keyboard Space/E visual feedback
+    syncStallProximityDom();
 
-    Object.keys(ctx.marketMeshes).forEach(key => {
-      const m = ctx.marketMeshes[key];
-      if (!m || !Array.isArray(m.cards)) return;
-      const shouldTilt = key === activeKey;
-      const restY = shouldTilt ? (bh + 0.45) : (bh + 0.04);
-      // Tilt positively around +X so the +Y card top face angles toward the south (+Z) camera
-      const tiltX = shouldTilt ? 0.40 : 0;
-
-      m.cards.forEach(cMesh => {
-        if (!cMesh) return;
-        cMesh.userData._aaaBaseY = restY;
-        cMesh.rotation.x = tiltX;
-        const isHovered = sceneState.hoveredObj === cMesh && cMesh.userData._aaaHoverKind === 'card';
-        if (isHovered) {
-          sceneState.hoveredRestY = restY;
-          cMesh.position.y = restY + (prefersReducedMotion() ? 0.04 : 0.16);
-          if (sceneState.hoverFrame) {
-            sceneState.hoverFrame.position.set(cMesh.position.x, cMesh.position.y, cMesh.position.z);
-            sceneState.hoverFrame.rotation.x = tiltX;
-          }
+    // Step rival floor actors & pause-aware telegraphs!
+    sceneState.stallRivals.forEach((ra) => {
+      if (ra.tx !== null) {
+        const dx = ra.tx - ra.x, dy = (ra.ty ?? rivalY) - ra.y;
+        const dist = Math.hypot(dx, dy);
+        const step = ra.speed * dt;
+        if (Math.abs(dx) > 0.3) ra.facing = dx < 0 ? -1 : 1;
+        if (dist <= step) {
+          ra.x = ra.tx; ra.y = ra.ty ?? rivalY;
+          ra.tx = null; ra.ty = null;
+          ra.moving = false;
+          const cb = ra.onArrive; ra.onArrive = null;
+          if (typeof cb === 'function') cb();
         } else {
-          cMesh.position.y = restY;
-        }
-      });
-    });
-
-    if (ctx.requestRender) ctx.requestRender(2);
-  }
-
-  function stopPillPointer(el) {
-    el.addEventListener('pointerdown', e => e.stopPropagation());
-    el.addEventListener('pointerup', e => e.stopPropagation());
-  }
-
-  function hideDesktopDirectPills() {
-    sceneState.cardPillNodes.forEach(n => { if (n) n.style.display = 'none'; });
-    if (sceneState.shelfPillNode) sceneState.shelfPillNode.style.display = 'none';
-    if (sceneState.activeHeaderNode) sceneState.activeHeaderNode.style.display = 'none';
-    if (sceneState.closedBannerNode) sceneState.closedBannerNode.style.display = 'none';
-    Object.keys(sceneState.islandPillNodes).forEach(k => {
-      const n = sceneState.islandPillNodes[k];
-      if (n) n.style.display = 'none';
-    });
-  }
-
-  function hideAllZoneBadges() {
-    Object.keys(sceneState.badgeNodes).forEach(k => {
-      const n = sceneState.badgeNodes[k];
-      if (n) n.style.display = 'none';
-    });
-  }
-
-  function separateLinearPills(items, axis, minBound, maxBound, gap) {
-    if (!items || items.length < 2) return;
-    items.sort((a, b) => a[axis] - b[axis]);
-    for (let pass = 0; pass < 4; pass++) {
-      for (let i = 0; i < items.length - 1; i++) {
-        const a = items[i];
-        const b = items[i + 1];
-        const halfA = (axis === 'x' ? a.w : a.h) * 0.5;
-        const halfB = (axis === 'x' ? b.w : b.h) * 0.5;
-        const minDist = halfA + halfB + gap;
-        const dist = b[axis] - a[axis];
-        if (dist < minDist) {
-          const push = (minDist - dist) * 0.5;
-          a[axis] -= push;
-          b[axis] += push;
-        }
-      }
-      // Keep inside viewport bounds
-      items.forEach(it => {
-        const half = (axis === 'x' ? it.w : it.h) * 0.5;
-        it[axis] = clamp(it[axis], minBound + half, Math.max(minBound + half, maxBound - half));
-      });
-    }
-  }
-
-  function separate2DPills(items, minX, maxX, minY, maxY, gap) {
-    if (!items || items.length < 2) return;
-    const g = typeof gap === 'number' ? gap : 6;
-    for (let pass = 0; pass < 14; pass++) {
-      let moved = false;
-      for (let i = 0; i < items.length; i++) {
-        for (let j = i + 1; j < items.length; j++) {
-          const a = items[i];
-          const b = items[j];
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const ox = (a.w + b.w) * 0.5 + g - Math.abs(dx);
-          const oy = (a.h + b.h) * 0.5 + g - Math.abs(dy);
-          if (ox > 0 && oy > 0) {
-            moved = true;
-            if (oy <= ox) {
-              const s = dy >= 0 ? 1 : -1;
-              a.y -= s * oy * 0.52;
-              b.y += s * oy * 0.52;
-            } else {
-              const s = dx >= 0 ? 1 : -1;
-              a.x -= s * ox * 0.52;
-              b.x += s * ox * 0.52;
-            }
-          }
-        }
-      }
-      items.forEach(it => {
-        it.x = clamp(it.x, minX + it.w * 0.5, Math.max(minX + it.w * 0.5, maxX - it.w * 0.5));
-        it.y = clamp(it.y, minY + it.h * 0.5, Math.max(minY + it.h * 0.5, maxY - it.h * 0.5));
-      });
-      if (!moved) break;
-    }
-
-    // Verify zero overlap; if tightly constrained (e.g. 320px phone), deterministically pack into clean 2-col rows
-    let hasOverlap = false;
-    for (let i = 0; i < items.length && !hasOverlap; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        const a = items[i];
-        const b = items[j];
-        if (Math.abs(b.x - a.x) < (a.w + b.w) * 0.5 + 1 && Math.abs(b.y - a.y) < (a.h + b.h) * 0.5 + 1) {
-          hasOverlap = true;
-          break;
-        }
-      }
-    }
-    if (hasOverlap) {
-      const sorted = items.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
-      const availW = Math.max(120, maxX - minX);
-      const rows = [];
-      let curRow = [];
-      let curW = 0;
-      sorted.forEach(it => {
-        const needW = curRow.length ? (curW + g + it.w) : it.w;
-        if (curRow.length > 0 && needW > availW) {
-          rows.push(curRow);
-          curRow = [it];
-          curW = it.w;
-        } else {
-          curRow.push(it);
-          curW = needW;
-        }
-      });
-      if (curRow.length) rows.push(curRow);
-
-      const rowHeights = rows.map(r => r.reduce((m, it) => Math.max(m, it.h), 0));
-      const totalH = rowHeights.reduce((s, h) => s + h, 0) + g * Math.max(0, rows.length - 1);
-      const availH = Math.max(0, maxY - minY);
-      const rowGap = rows.length > 1
-        ? (totalH <= availH ? g : Math.max(2, (availH - rowHeights.reduce((s, h) => s + h, 0)) / (rows.length - 1)))
-        : 0;
-      let cursorY = minY + Math.max(0, (availH - (rowHeights.reduce((s, h) => s + h, 0) + rowGap * Math.max(0, rows.length - 1))) * 0.5);
-
-      rows.forEach((row, rIdx) => {
-        row.sort((a, b) => a.x - b.x);
-        const rh = rowHeights[rIdx];
-        const rowW = row.reduce((s, it) => s + it.w, 0) + g * Math.max(0, row.length - 1);
-        let cursorX = minX + Math.max(0, (availW - rowW) * 0.5);
-        row.forEach(it => {
-          it.x = clamp(cursorX + it.w * 0.5, minX + it.w * 0.5, Math.max(minX + it.w * 0.5, maxX - it.w * 0.5));
-          it.y = cursorY + rh * 0.5;
-          cursorX += it.w + g;
-        });
-        cursorY += rh + rowGap;
-      });
-    }
-  }
-
-  function ensureCardPillNode(index, layer) {
-    let btn = sceneState.cardPillNodes[index];
-    if (!btn || !btn.isConnected) {
-      btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'vdb-3d-card-pill';
-      stopPillPointer(btn);
-      const nameEl = document.createElement('span');
-      nameEl.className = 'vdb-cp-name';
-      const metaEl = document.createElement('span');
-      metaEl.className = 'vdb-cp-meta';
-      const ownerEl = document.createElement('span');
-      ownerEl.className = 'vdb-cp-owner';
-      const ctaEl = document.createElement('span');
-      ctaEl.className = 'vdb-cp-cta';
-      btn.append(nameEl, ownerEl, metaEl, ctaEl);
-      btn._parts = { nameEl, metaEl, ownerEl, ctaEl };
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (btn.disabled) return;
-        const mk = btn.dataset.marketKey;
-        const slot = Number(btn.dataset.cardSlot);
-        if (mk && Number.isFinite(slot)) invokeBuyCard(mk, slot);
-      });
-      layer.appendChild(btn);
-      sceneState.cardPillNodes[index] = btn;
-    }
-    return btn;
-  }
-
-  function ensureShelfPillNode(layer) {
-    let btn = sceneState.shelfPillNode;
-    if (!btn || !btn.isConnected) {
-      btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'vdb-3d-card-pill is-shelf';
-      stopPillPointer(btn);
-      const nameEl = document.createElement('span');
-      nameEl.className = 'vdb-cp-name';
-      const ctaEl = document.createElement('span');
-      ctaEl.className = 'vdb-cp-cta';
-      btn.append(nameEl, ctaEl);
-      btn._parts = { nameEl, ctaEl };
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (btn.disabled) return;
-        const mk = btn.dataset.shelfMarket;
-        if (mk) invokeBuyShelf(mk);
-      });
-      layer.appendChild(btn);
-      sceneState.shelfPillNode = btn;
-    }
-    return btn;
-  }
-
-  function ensureIslandPillGroup(id, layer, styleVars) {
-    let wrap = sceneState.islandPillNodes[id];
-    if (!wrap || !wrap.isConnected) {
-      wrap = document.createElement('div');
-      wrap.className = 'vdb-3d-island-group';
-      wrap.dataset.islandGroup = id;
-      stopPillPointer(wrap);
-
-      const mainBtn = document.createElement('button');
-      mainBtn.type = 'button';
-      mainBtn.className = 'vdb-3d-island-btn';
-      mainBtn.dataset.islandAction = id === 'garbage' ? 'dispose_1' : id;
-      if (styleVars && styleVars.bg) mainBtn.style.setProperty('--isl-bg', styleVars.bg);
-      if (styleVars && styleVars.border) mainBtn.style.setProperty('--isl-border', styleVars.border);
-      mainBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (!mainBtn.disabled) invokeIslandAction(mainBtn.dataset.islandAction);
-      });
-      wrap.appendChild(mainBtn);
-
-      let subBtn = null;
-      if (id === 'garbage') {
-        subBtn = document.createElement('button');
-        subBtn.type = 'button';
-        subBtn.className = 'vdb-3d-island-btn is-secondary';
-        subBtn.dataset.islandAction = 'dispose_all';
-        subBtn.textContent = 'Sạch';
-        subBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (!subBtn.disabled) invokeIslandAction('dispose_all');
-        });
-        wrap.appendChild(subBtn);
-      }
-
-      wrap._mainBtn = mainBtn;
-      wrap._subBtn = subBtn;
-      layer.appendChild(wrap);
-      sceneState.islandPillNodes[id] = wrap;
-    }
-    return wrap;
-  }
-
-  function packStrictLinear(items, axis, minBound, maxBound, gap) {
-    if (!items || !items.length) return;
-    items.sort((a, b) => a[axis] - b[axis]);
-    // Forward pass: push every item cleanly past previous item's trailing edge + gap
-    let cursor = minBound;
-    for (let i = 0; i < items.length; i++) {
-      const half = (axis === 'x' ? items[i].w : items[i].h) * 0.5;
-      const minCenter = cursor + half;
-      items[i][axis] = Math.max(items[i][axis], minCenter);
-      cursor = items[i][axis] + half + gap;
-    }
-    // Backward pass: if trailing item exceeded maxBound, shift backward preserving exact >= gap
-    let endCursor = maxBound;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const half = (axis === 'x' ? items[i].w : items[i].h) * 0.5;
-      const maxCenter = endCursor - half;
-      if (items[i][axis] > maxCenter) {
-        items[i][axis] = maxCenter;
-      }
-      endCursor = items[i][axis] - half - gap;
-    }
-  }
-
-  function layoutPillGrid2x2(orderedItems, leftBound, rightBound, topBound, bottomBound, colGap, rowGap, anchorLeft) {
-    const n = orderedItems.length;
-    if (!n) return;
-    // Row 1: [0, 1] (Kệ Úp, Card 0), Row 2: [2, 3] (Card 1, Card 2)
-    const p0 = orderedItems[0];
-    const p1 = orderedItems[1] || null;
-    const p2 = orderedItems[2] || null;
-    const p3 = orderedItems[3] || null;
-
-    const col0W = Math.max(p0.w, p2 ? p2.w : 0);
-    const col1W = Math.max(p1 ? p1.w : 0, p3 ? p3.w : 0);
-    const hasCol1 = Boolean(p1 || p3);
-    const gridW = col0W + (hasCol1 ? (colGap + col1W) : 0);
-
-    const row0H = Math.max(p0.h, p1 ? p1.h : 0);
-    const row1H = Math.max(p2 ? p2.h : 0, p3 ? p3.h : 0);
-    const hasRow1 = Boolean(p2 || p3);
-    const gridH = row0H + (hasRow1 ? (rowGap + row1H) : 0);
-
-    const maxLeft = Math.max(leftBound, rightBound - gridW);
-    const gridLeft = clamp(anchorLeft, leftBound, maxLeft);
-
-    const availH = Math.max(0, bottomBound - topBound);
-    const gridTop = clamp(topBound + Math.max(0, (availH - gridH) * 0.5), topBound, Math.max(topBound, bottomBound - gridH));
-
-    const c0X = gridLeft + col0W * 0.5;
-    const c1X = gridLeft + col0W + colGap + col1W * 0.5;
-    const r0Y = gridTop + row0H * 0.5;
-    const r1Y = gridTop + row0H + rowGap + row1H * 0.5;
-
-    p0.x = c0X; p0.y = r0Y;
-    if (p1) { p1.x = c1X; p1.y = r0Y; }
-    if (p2) { p2.x = c0X; p2.y = r1Y; }
-    if (p3) { p3.x = c1X; p3.y = r1Y; }
-  }
-
-  function renderDesktopPhase2MarketPills(layer, stage, camera, THREE, shopKey, activeData) {
-    const ctx = sceneState.ctx;
-    const meshes = ctx && ctx.marketMeshes && ctx.marketMeshes[shopKey];
-    if (!meshes) return;
-    const bh = typeof ctx.boardHeight === 'number' ? ctx.boardHeight : 0.35;
-    const bcz = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-    const meta = getMarketMeta(shopKey);
-    const isClosed = Boolean(activeData && activeData.isClosed);
-    const cardsData = (activeData && Array.isArray(activeData.cards)) ? activeData.cards : null;
-    const isVertical = shopKey === 'carbs' || shopKey === 'vegetable';
-    const proj = new THREE.Vector3();
-    const minY = stage.topPx + (stage.isMobile ? 6 : 8);
-    const maxY = stage.bottomPx - (stage.isMobile ? 8 : 10);
-    let minX = stage.isMobile ? 6 : (stage.leftPx + 10);
-    let maxX = stage.isMobile ? (stage.vw - 6) : (stage.rightPx - 10);
-    if (!stage.isMobile && maxX < minX + 180) {
-      minX = 14;
-      maxX = stage.vw - 14;
-    }
-
-    // 1. Position Active Market Title Banner FIRST & measure its actual bottom so card pills NEVER collide with it
-    let cardsMinY = minY;
-    const zone = sceneState.marketZones[shopKey];
-    if (zone) {
-      let hdr = sceneState.activeHeaderNode;
-      if (!hdr || !hdr.isConnected) {
-        hdr = document.createElement('div');
-        hdr.className = 'vdb-3d-badge is-active';
-        layer.appendChild(hdr);
-        sceneState.activeHeaderNode = hdr;
-      }
-      hdr.textContent = stage.isMobile
-        ? `📍 ${meta.emoji} ${meta.short} · $${meta.cost}`
-        : `📍 ${meta.emoji} ${meta.name}`;
-      hdr.style.display = 'inline-flex';
-      const hdrRect0 = hdr.getBoundingClientRect();
-      const hdrH = Math.ceil(hdrRect0.height) || 24;
-      const hdrW = Math.ceil(hdrRect0.width) || 160;
-      proj.set(zone.meta.cx, bh + 2.25, zone.meta.cz - (isVertical ? 5.2 : 1.5)).project(camera);
-      const minHx = minX + hdrW * 0.5;
-      const maxHx = Math.max(minHx, maxX - hdrW * 0.5);
-      const hx = stage.isMobile
-        ? clamp(stage.vw * 0.5, minHx, maxHx)
-        : clamp((proj.x * 0.5 + 0.5) * stage.vw, minHx, maxHx);
-      const minHy = stage.topPx + hdrH + 5;
-      const maxHy = Math.max(minHy, maxY - (stage.isMobile ? 148 : 172));
-      const hy = stage.isMobile
-        ? minHy
-        : clamp((-proj.y * 0.5 + 0.5) * stage.vh, minHy, maxHy);
-      hdr.style.transform = `translate3d(${Math.round(hx)}px, ${Math.round(hy)}px, 0) translate(-50%, -100%)`;
-      const hdrBottom = Math.ceil(hdr.getBoundingClientRect().bottom || hy);
-      cardsMinY = Math.max(minY, hdrBottom + (stage.isMobile ? 8 : 10));
-    }
-
-    if (isClosed) {
-      let cb = sceneState.closedBannerNode;
-      if (!cb || !cb.isConnected) {
-        cb = document.createElement('div');
-        cb.className = 'vdb-3d-badge is-closed';
-        layer.appendChild(cb);
-        sceneState.closedBannerNode = cb;
-      }
-      cb.textContent = '🛑 CHỢ ĐANG BỊ PHONG TỎA HÔM NAY';
-      cb.style.display = 'inline-flex';
-      cb.style.transform = `translate3d(${Math.round(stage.centerX)}px, ${Math.round(stage.centerPx)}px, 0) translate(-50%, -50%)`;
-    }
-
-    const placed = [];
-
-    // 2. Shelf Deck (Kệ Úp) pill — update content & display BEFORE measuring real getBoundingClientRect()
-    const shelfBtn = ensureShelfPillNode(layer);
-    const shelfCount = activeData && typeof activeData.shelfCount === 'number'
-      ? activeData.shelfCount
-      : meta.shelfCount;
-    const shelfCost = activeData && typeof activeData.shelfCost === 'number'
-      ? activeData.shelfCost
-      : meta.cost;
-    shelfBtn.dataset.shelfMarket = shopKey;
-    shelfBtn.disabled = isClosed || shelfCount <= 0;
-    const shelfSig = `${shopKey}|${shelfCost}|${shelfCount}|${isClosed}`;
-    if (shelfBtn.dataset.sig !== shelfSig) {
-      shelfBtn.dataset.sig = shelfSig;
-      shelfBtn._parts.nameEl.textContent = '📦 Kệ Úp';
-      shelfBtn._parts.ctaEl.textContent = shelfCount > 0 ? `$${shelfCost} · còn ${shelfCount}` : 'ĐÃ HẾT';
-    }
-    if (meshes.deck) {
-      const anchorX = meshes.deck.position.x + (isVertical ? (shopKey === 'carbs' ? 1.85 : -1.85) : 0);
-      const anchorZ = meshes.deck.position.z + (isVertical ? 0 : 1.38);
-      proj.set(anchorX, bh + 0.25, anchorZ).project(camera);
-      if (proj.z > -1 && proj.z < 1) {
-        shelfBtn.style.display = 'inline-flex';
-        const r = shelfBtn.getBoundingClientRect();
-        placed.push({
-          orderIdx: 0,
-          node: shelfBtn,
-          x: (proj.x * 0.5 + 0.5) * stage.vw,
-          y: (-proj.y * 0.5 + 0.5) * stage.vh,
-          w: Math.ceil(r.width) || shelfBtn.offsetWidth || 126,
-          h: Math.ceil(r.height) || shelfBtn.offsetHeight || 52,
-        });
-      }
-    }
-
-    // 3. 3 Counter Card pills — update content & display BEFORE measuring real getBoundingClientRect()
-    (meshes.cards || []).forEach((cMesh, idx) => {
-      const btn = ensureCardPillNode(idx, layer);
-      const fromData = cardsData ? cardsData.find(c => c && c.idx === idx) || cardsData[idx] : null;
-      const cd = cMesh && cMesh.cardData;
-      let state = fromData && fromData.state ? fromData.state : null;
-      let name = (fromData && fromData.name) || (cd && cd.name) || '';
-      let emoji = (fromData && fromData.emoji) || (cd && cd.emoji) || '📦';
-      let cost = (fromData && typeof fromData.cost === 'number') ? fromData.cost : (cd && typeof cd.cost === 'number' ? cd.cost : meta.cost);
-      let ownerName = (fromData && fromData.ownerName) || (cd && cd.claimedBy && cd.claimedBy.name) || '';
-      let ownerAvatar = (fromData && fromData.ownerAvatar) || (cd && cd.claimedBy && cd.claimedBy.avatar) || '👤';
-      let snatchCost = (fromData && typeof fromData.snatchCost === 'number') ? fromData.snatchCost : (cost + 50);
-      let neededFor = (fromData && fromData.neededFor) || '';
-
-      if (!neededFor && name) {
-        const hintStr = getCardRecipeHintText(name, shopKey);
-        if (hintStr) neededFor = hintStr.replace(/^🎯\s*Cần cho\s*/i, '');
-      }
-      if (!state) {
-        if (!cd) state = 'empty';
-        else if (cd.claimedBy) state = 'claimed';
-        else state = 'available';
-      }
-
-      btn.dataset.marketKey = shopKey;
-      btn.dataset.cardSlot = String(idx);
-      btn.dataset.actionState = state;
-      const clickable = !isClosed && (state === 'available' || state === 'claimed');
-      btn.disabled = !clickable;
-
-      const pillClass = 'vdb-3d-card-pill'
-        + (state === 'claimed' ? ' is-claimed' : '')
-        + (state === 'owned' ? ' is-owned' : '')
-        + (state === 'empty' || state === 'sold' ? ' is-empty' : '')
-        + (neededFor && clickable ? ' is-needed' : '');
-      const sig = `${shopKey}|${idx}|${state}|${name}|${cost}|${snatchCost}|${ownerName}|${neededFor}|${isClosed}`;
-      if (btn.dataset.sig !== sig) {
-        btn.dataset.sig = sig;
-        btn.className = pillClass;
-        btn._parts.nameEl.textContent = name ? `${emoji} ${name}` : (state === 'sold' ? 'ĐÃ BÁN' : 'TRỐNG');
-
-        if (state === 'claimed' && ownerName) {
-          btn._parts.ownerEl.textContent = `${ownerAvatar} ${ownerName}`;
-          btn._parts.ownerEl.style.display = 'block';
-        } else {
-          btn._parts.ownerEl.textContent = '';
-          btn._parts.ownerEl.style.display = 'none';
-        }
-
-        if (neededFor && (state === 'available' || state === 'claimed')) {
-          btn._parts.metaEl.textContent = `🎯 Cần cho ${neededFor}`;
-          btn._parts.metaEl.style.display = 'block';
-        } else {
-          btn._parts.metaEl.textContent = '';
-          btn._parts.metaEl.style.display = 'none';
-        }
-
-        if (state === 'available') btn._parts.ctaEl.textContent = `Mua $${cost}`;
-        else if (state === 'claimed') btn._parts.ctaEl.textContent = `🔨 Tranh $${snatchCost}`;
-        else if (state === 'owned') btn._parts.ctaEl.textContent = '✓ ĐÃ MUA';
-        else if (state === 'sold') btn._parts.ctaEl.textContent = 'HẾT';
-        else btn._parts.ctaEl.textContent = 'TRỐNG';
-      }
-
-      if (cMesh) {
-        const anchorX = cMesh.position.x + (isVertical ? (shopKey === 'carbs' ? 1.85 : -1.85) : 0);
-        const anchorZ = cMesh.position.z + (isVertical ? 0 : 1.38);
-        proj.set(anchorX, bh + 0.15, anchorZ).project(camera);
-        if (proj.z > -1 && proj.z < 1) {
-          btn.style.display = 'inline-flex';
-          const r = btn.getBoundingClientRect();
-          placed.push({
-            orderIdx: idx + 1,
-            node: btn,
-            x: (proj.x * 0.5 + 0.5) * stage.vw,
-            y: (-proj.y * 0.5 + 0.5) * stage.vh,
-            w: Math.ceil(r.width) || btn.offsetWidth || 136,
-            h: Math.ceil(r.height) || btn.offsetHeight || 64,
-          });
-        }
-      }
-    });
-
-    // 4. Guaranteed Zero-Overlap Layout strictly inside [minX .. maxX] x [cardsMinY .. maxY]
-    if (placed.length) {
-      const gap = stage.isMobile ? (stage.vw < 360 ? 6 : 8) : 10;
-      const availH = Math.max(0, maxY - cardsMinY);
-      const availW = Math.max(0, maxX - minX);
-
-      if (stage.isMobile) {
-        // Mobile (<768px): always render crisp centered 2x2 grid ([Kệ Úp, Card 0] / [Card 1, Card 2]) over zoomed-in stall!
-        const ordered = placed.slice().sort((a, b) => a.orderIdx - b.orderIdx);
-        const col0W = Math.max(ordered[0].w, ordered[2] ? ordered[2].w : 0);
-        const col1W = Math.max(ordered[1] ? ordered[1].w : 0, ordered[3] ? ordered[3].w : 0);
-        const gridW = col0W + (ordered.length > 1 ? gap + col1W : 0);
-        const centerAnchorLeft = minX + Math.max(0, (availW - gridW) * 0.5);
-        layoutPillGrid2x2(ordered, minX, maxX, cardsMinY, maxY, gap, gap, centerAnchorLeft);
-      } else if (isVertical) {
-        const totalColH = placed.reduce((s, it) => s + it.h, 0) + gap * Math.max(0, placed.length - 1);
-        if (totalColH <= availH - 4) {
-          // Fits comfortably in 1 crisp vertical column right beside the stall, strictly clear of Rival Flanks!
-          const maxW = placed.reduce((m, it) => Math.max(m, it.w), 0);
-          const avgX = placed.reduce((s, it) => s + it.x, 0) / placed.length;
-          const colX = clamp(avgX, minX + maxW * 0.5, Math.max(minX + maxW * 0.5, maxX - maxW * 0.5));
-          packStrictLinear(placed, 'y', cardsMinY, maxY, gap);
-          placed.forEach(it => { it.x = colX; });
-        } else {
-          // Tight height (e.g. 1280x600, 820x640, or tall 🎯 Cần cho... pills): crisp 2x2 grid clear of flanks!
-          const ordered = placed.slice().sort((a, b) => a.orderIdx - b.orderIdx);
-          const inwardWorldX = shopKey === 'carbs' ? -10.3 : 10.3;
-          proj.set(inwardWorldX, bh + 0.3, bcz - 0.1).project(camera);
-          const inwardScreenX = (proj.x * 0.5 + 0.5) * stage.vw;
-          const col0W = Math.max(ordered[0].w, ordered[2] ? ordered[2].w : 0);
-          const col1W = Math.max(ordered[1] ? ordered[1].w : 0, ordered[3] ? ordered[3].w : 0);
-          const gridW = col0W + (ordered.length > 1 ? gap + col1W : 0);
-          const anchorLeft = shopKey === 'carbs'
-            ? (inwardScreenX + 10)
-            : (inwardScreenX - 10 - gridW);
-          layoutPillGrid2x2(ordered, minX, maxX, cardsMinY, maxY, gap, gap, anchorLeft);
+          ra.x += (dx / dist) * step;
+          ra.y += (dy / dist) * step;
+          ra.moving = true;
+          ra.walkPhase += dt * 14;
         }
       } else {
-        const totalRowW = placed.reduce((s, it) => s + it.w, 0) + gap * Math.max(0, placed.length - 1);
-        const maxH = placed.reduce((m, it) => Math.max(m, it.h), 0);
-        if (totalRowW <= availW) {
-          // Fits cleanly in 1 crisp horizontal row strictly inside [minX .. maxX]!
-          packStrictLinear(placed, 'x', minX, maxX, gap);
-          const avgY = placed.reduce((s, it) => s + it.y, 0) / placed.length;
-          const rowY = clamp(avgY, cardsMinY + maxH * 0.5, Math.max(cardsMinY + maxH * 0.5, maxY - maxH * 0.5));
-          placed.forEach(it => { it.y = rowY; });
-        } else {
-          // Narrow arena (e.g. 768–820px or active Rival Flanks): centered 2x2 grid inside [minX .. maxX]!
-          const ordered = placed.slice().sort((a, b) => a.orderIdx - b.orderIdx);
-          const col0W = Math.max(ordered[0].w, ordered[2] ? ordered[2].w : 0);
-          const col1W = Math.max(ordered[1] ? ordered[1].w : 0, ordered[3] ? ordered[3].w : 0);
-          const gridW = col0W + (ordered.length > 1 ? gap + col1W : 0);
-          const avgX = ordered.reduce((s, it) => s + it.x, 0) / ordered.length;
-          layoutPillGrid2x2(ordered, minX, maxX, cardsMinY, maxY, gap, gap, avgX - gridW * 0.5);
+        ra.moving = false;
+        if (!ra.kicked && !paused && nowMs >= ra.nextStrollAt && !Array.from(sceneState.stallTelegraphs.values()).some(t => t.chefId === ra.id)) {
+          ra.nextStrollAt = nowMs + 2800 + Math.random() * 3500;
+          ra.tx = clamp(22 + Math.random() * 56, 18, 82);
+          ra.ty = rivalY;
+          ra.speed = 15;
         }
       }
+      applyFloorActorDom(ra, nowMs);
+    });
 
-      placed.forEach(it => {
-        it.node.style.transform = `translate3d(${Math.round(it.x)}px, ${Math.round(it.y)}px, 0) translate(-50%, -50%)`;
+    if (!paused && sceneState.stallTelegraphs.size > 0) {
+      const doneList = [];
+      sceneState.stallTelegraphs.forEach((t) => {
+        t.elapsedMs += dt * 1000;
+        const pct = t.elapsedMs / t.durationMs;
+        updateTelegraphSlotDom(t.slotIdx, pct);
+        if (t.elapsedMs >= t.durationMs) doneList.push(t);
+      });
+      doneList.forEach(t => {
+        sceneState.stallTelegraphs.delete(t.slotIdx);
+        clearTelegraphSlotDom(t.slotIdx);
+        const ra = sceneState.stallRivals.get(t.chefId);
+        if (ra) {
+          ra.el.classList.remove('is-alert');
+          ra.hopPulse = 1.0;
+          setActorSpeech(ra, 'Lấy được rồi! 😏');
+          setTimeout(() => { if (ra.speechEl?.textContent === 'Lấy được rồi! 😏') setActorSpeech(ra, ''); }, 1400);
+        }
+        if (typeof t.onComplete === 'function') t.onComplete();
       });
     }
   }
 
-  function renderDesktopPhase2IslandPills(layer, stage, camera, THREE, activeData) {
-    const ctx = sceneState.ctx;
-    const bh = typeof ctx.boardHeight === 'number' ? ctx.boardHeight : 0.35;
-    const bcz = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-    const isl = (activeData && activeData.island) || {};
-    const garbage = Number(isl.garbage) || 0;
-    const garbageCost = typeof isl.garbageCost === 'number' ? isl.garbageCost : 100;
-    const money = typeof isl.money === 'number' ? isl.money : 9999;
-    const upgradesCount = Number(isl.upgradesCount) || 0;
-    const actionCost = typeof isl.actionCost === 'number' ? isl.actionCost : 200;
-    const chocCount = Number(isl.chocolateCount) || 0;
-    const chocVal = typeof isl.chocolateValue === 'number' ? isl.chocolateValue : 500;
-    const dumpsterCount = Number(isl.dumpsterCount) || 0;
-    const mob = stage.isMobile;
-
-    const specs = [
-      {
-        id: 'garbage',
-        pos: new THREE.Vector3(-4.6, bh + 2.35, bcz - 0.8),
-        bg: 'rgba(116, 22, 22, 0.94)',
-        border: '#f29494',
-        label: mob ? `🧹 Rác ($${garbageCost}·${garbage})` : `🧹 Đổ Rác ($${garbageCost} · ${garbage} túi)`,
-        disabled: garbage <= 0 || money < garbageCost,
-        showSub: garbage > 1,
-        subDisabled: money < garbageCost * garbage,
-      },
-      {
-        id: 'dumpster',
-        pos: new THREE.Vector3(-4.6, bh + 0.35, bcz + 2.75),
-        bg: 'rgba(7, 62, 48, 0.94)',
-        border: '#5eead4',
-        label: mob ? `♻️ Khay (${dumpsterCount})` : `♻️ Khay Bỏ ($0 · ${dumpsterCount} thẻ)`,
-        disabled: dumpsterCount <= 0,
-      },
-      {
-        id: 'upgrade',
-        pos: new THREE.Vector3(0, bh + 0.85, bcz - 0.35),
-        bg: 'rgba(98, 48, 12, 0.94)',
-        border: '#e5be6a',
-        label: `🛠️ Nâng Cấp (${upgradesCount}/4)`,
-        disabled: upgradesCount >= 4,
-      },
-      {
-        id: 'chocolate',
-        pos: new THREE.Vector3(0, bh + 0.4, bcz + 2.85),
-        bg: 'rgba(76, 26, 12, 0.94)',
-        border: '#e6a84c',
-        label: mob ? `🍫 Sô-cô-la +$${chocVal}${chocCount > 0 ? ' ×' + chocCount : ''}` : `🍫 Bán Sô-cô-la (+$${chocVal}${chocCount > 0 ? ' · ×' + chocCount : ''})`,
-        disabled: chocCount <= 0,
-      },
-      {
-        id: 'action',
-        pos: new THREE.Vector3(4.6, bh + 1.45, bcz + 0.2),
-        bg: 'rgba(62, 20, 96, 0.94)',
-        border: '#cfa4f8',
-        label: mob ? `⚡ Thẻ ($${actionCost})` : `⚡ Thẻ Hành Động ($${actionCost})`,
-        disabled: money < actionCost,
-      },
-    ];
-
-    const proj = new THREE.Vector3();
-    const minY = stage.topPx + (mob ? 14 : 24);
-    const maxY = stage.bottomPx - (mob ? 8 : 14);
-    let minX = mob ? 6 : (stage.leftPx + 10);
-    let maxX = mob ? (stage.vw - 6) : (stage.rightPx - 10);
-    if (!mob && maxX < minX + 180) {
-      minX = 20;
-      maxX = stage.vw - 20;
+  function stepKitchenFrame(dt, nowMs, ctx) {
+    const kp = sceneState.kitchenPlayer;
+    if (!kp) return;
+    const [vx, vy] = getInputVector();
+    const paused = !!(ctx && typeof ctx.isPhase3Paused === 'function' && ctx.isPhase3Paused());
+    if (vx !== 0 || vy !== 0) {
+      // Settle any in-flight loading/serving cleanly instead of dropping callback or sticking carryEl!
+      settlePendingKitchenWalk();
+      kp.tx = null; kp.ty = null;
+      kp.x = clamp(kp.x + vx * 46 * dt, 10, 90);
+      kp.y = clamp(kp.y + vy * 24 * dt, 81, 87);
+      if (Math.abs(vx) > 0.08) kp.facing = vx < 0 ? -1 : 1;
+      kp.moving = true;
+      kp.walkPhase += dt * 15;
+    } else if (kp.tx !== null) {
+      const dx = kp.tx - kp.x, dy = (kp.ty ?? 85) - kp.y;
+      const dist = Math.hypot(dx, dy);
+      const step = kp.speed * dt;
+      if (Math.abs(dx) > 0.3) kp.facing = dx < 0 ? -1 : 1;
+      if (dist <= step) {
+        kp.x = kp.tx; kp.y = kp.ty ?? 85;
+        kp.tx = null; kp.ty = null;
+        kp.moving = false;
+        const cb = kp.onArrive; kp.onArrive = null;
+        if (typeof cb === 'function') cb();
+      } else {
+        kp.x += (dx / dist) * step;
+        kp.y += (dy / dist) * step;
+        kp.moving = true;
+        kp.walkPhase += dt * 16;
+      }
+    } else {
+      kp.moving = false;
     }
-    const placed = [];
+    if (kp.hopPulse > 0) kp.hopPulse = Math.max(0, kp.hopPulse - dt * 3);
+    applyFloorActorDom(kp, nowMs);
 
-    specs.forEach(sp => {
-      const wrap = ensureIslandPillGroup(sp.id, layer, { bg: sp.bg, border: sp.border });
-      wrap._mainBtn.textContent = sp.label;
-      wrap._mainBtn.disabled = sp.disabled;
-      if (wrap._subBtn) {
-        wrap._subBtn.style.display = sp.showSub ? 'inline-flex' : 'none';
-        wrap._subBtn.disabled = Boolean(sp.subDisabled);
-      }
-
-      proj.copy(sp.pos).project(camera);
-      if (proj.z <= -1 || proj.z >= 1) {
-        wrap.style.display = 'none';
-        return;
-      }
-      wrap.style.display = 'inline-flex';
-      const r = wrap.getBoundingClientRect();
-      const sx = (proj.x * 0.5 + 0.5) * stage.vw;
-      const sy = (-proj.y * 0.5 + 0.5) * stage.vh;
-      placed.push({
-        node: wrap,
-        x: sx,
-        y: sy,
-        w: Math.ceil(r.width) || wrap.offsetWidth || (mob ? 118 : 168),
-        h: Math.ceil(r.height) || wrap.offsetHeight || (mob ? 30 : 36),
+    // Advance sizzling woks in real time (paused cleanly whenever a modal/dialog is open!)
+    if (!paused) {
+      sceneState.kitchenWoks.forEach(w => {
+        if (w.tossFlash > 0) w.tossFlash = Math.max(0, w.tossFlash - dt * 3.5);
+        if (w.status === 'cooking') {
+          w.progress = Math.min(1, w.progress + (dt * 1000) / w.durationMs);
+          updateWokProgressDom(w);
+          if (w.progress >= 1) completeWokCooking(w);
+        }
       });
-    });
-
-    separate2DPills(placed, minX, maxX, minY, maxY, mob ? 6 : 10);
-    placed.forEach(it => {
-      it.node.style.transform = `translate3d(${Math.round(it.x)}px, ${Math.round(it.y)}px, 0) translate(-50%, -50%)`;
-    });
+    }
   }
 
-  function projectMarketBadges() {
-    if (!HAS_DOM || !sceneState.ctx || !sceneState.ctx.camera) return;
-    ensureStageOverlayDOM();
-    const layer = sceneState.badgesLayer;
-    if (!layer) return;
-
-    const modalOpen = isModalOpenSafe();
-    const stage = measureOpenStage();
-    const isMatOpen = Boolean(document.body && document.body.classList.contains('rr-mat-open'));
-    if (modalOpen || sceneState.peekMode || (stage.isMobile && isMatOpen)) {
-      layer.style.display = 'none';
-      hideTooltip();
+  function stepActorsFrame(nowMs) {
+    sceneState.actorRaf = 0;
+    if (!sceneState.stageRoot) {
+      sceneState.lastFrameTs = 0;
       return;
     }
-    layer.style.display = 'block';
+    const activeSc = sceneState.stageRoot.dataset.scene;
+    const dt = sceneState.lastFrameTs ? Math.min(0.05, (nowMs - sceneState.lastFrameTs) / 1000) : 0.016;
+    sceneState.lastFrameTs = nowMs;
 
-    const { THREE, camera } = sceneState.ctx;
-    const minY = stage.topPx + (stage.isMobile ? 14 : 22);
-    const maxY = Math.max(minY + 28, stage.bottomPx - 8);
-    const phase = getPhaseSafe();
-    const selectedDest = getSelectedDestSafe();
-    const currentLoc = getCurrentLocationSafe();
-    const rawNeeds = getRawNeedsSafe();
-    // Unified Direct Interactive 3D Board Plaques on ALL viewports (Desktop & Mobile, >=300px)
-    // Mobile floor (64) stays strictly below measureOpenStage()'s 70 floor so Mobile Phase 1 never falls back to hidden <div>s
-    const isDirectBoard = stage.vw >= 300 && stage.openH >= (stage.isMobile ? 64 : 120);
+    const ctx = sceneState.interactiveCtx;
+    const gs = ctx && typeof ctx.getGameState === 'function' ? ctx.getGameState() : null;
 
-    camera.updateMatrixWorld();
-    const proj = new THREE.Vector3();
+    if (activeSc === 'stall') {
+      if (ctx && gs) stepStallFrame(dt, nowMs, ctx, gs);
+      sceneState.actorRaf = requestAnimationFrame(stepActorsFrame);
+      return;
+    }
+    if (activeSc === 'kitchen') {
+      stepKitchenFrame(dt, nowMs, ctx);
+      sceneState.actorRaf = requestAnimationFrame(stepActorsFrame);
+      return;
+    }
+    if (activeSc !== 'town') {
+      sceneState.lastFrameTs = 0;
+      return;
+    }
 
-    // UNIFIED BOARD-FIRST DIRECT 3D CONTROLS (Desktop + Mobile Open-Wood Tabletop)
-    if (isDirectBoard) {
-      // Phase 1: Clickable plaques on ALL 6 Markets + Chợ Bến Thành Island
-      if (phase === 1) {
-        hideDesktopDirectPills();
-        const placedP1 = [];
+    const phase = (gs && gs.phase) || 1;
+    const pId = gs && gs.player ? String(gs.player.id) : null;
 
-        Object.keys(sceneState.marketZones).forEach(key => {
-          const zone = sceneState.marketZones[key];
-          let node = sceneState.badgeNodes[key];
-          if (!node || !node.isConnected || node.tagName !== 'BUTTON') {
-            if (node && node.parentNode) node.parentNode.removeChild(node);
-            node = document.createElement('button');
-            node.type = 'button';
-            node.className = 'vdb-3d-market-pill';
-            node.dataset.market = key;
-            stopPillPointer(node);
-            const labelSpan = document.createElement('span');
-            labelSpan.className = 'vdb-mp-label';
-            const costSpan = document.createElement('span');
-            costSpan.className = 'vdb-mp-cost';
-            const needSpan = document.createElement('span');
-            needSpan.className = 'vdb-mp-need';
-            node.append(labelSpan, costSpan, needSpan);
-            node._parts = { labelSpan, costSpan, needSpan };
-            node.addEventListener('click', (e) => {
-              e.stopPropagation();
-              invokeSelectMarket(key);
-            });
-            node.addEventListener('pointerenter', (e) => {
-              if (e.pointerType === 'touch') return;
-              sceneState.hoveredMarketKey = key;
-              updateMarketGlowRings();
-              if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(2);
-              const meta = getMarketMeta(key);
-              const need = normalizeMarketNeed(getRawNeedsSafe(), key);
-              const isSel = key === getSelectedDestSafe();
-              const priceLabel = key === 'island' ? 'Miễn phí · Đổ Rác / Nâng Cấp / Thẻ' : `$${meta.cost}/thẻ`;
-              const hint = need.count > 0
-                ? `🎯 ×${need.count} cần${need.recipes.length ? ' (' + need.recipes.slice(0, 2).join(', ') + ')' : ''}`
-                : '';
-              showTooltip(e.clientX, e.clientY, `${meta.emoji} ${meta.name}`, `${priceLabel} · ${isSel ? '✓ Đang chọn' : 'Bấm để chọn chợ này'}`, hint);
-            });
-            node.addEventListener('pointerleave', () => {
-              if (sceneState.hoveredMarketKey === key) {
-                sceneState.hoveredMarketKey = null;
-                updateMarketGlowRings();
-                if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(2);
+    // 1. Direct WASD / Arrow-Key / Touch Joystick RPG Steering for Player Chef in Phase 1 (blocked during 3-2-1 countdown)!
+    const cdSteeringBlocked = sceneState.goCountdownActive || (ctx && typeof ctx.isPhase1CountdownActive === 'function' && ctx.isPhase1CountdownActive());
+    const [ivx, ivy] = cdSteeringBlocked ? [0, 0] : getInputVector();
+    const hasSteer = (ivx !== 0 || ivy !== 0);
+    if (pId && phase === 1 && hasSteer) {
+      const me = sceneState.actors.get(pId);
+      if (me) {
+        const kbSpeed = 24;
+        const [nx, ny] = pushOutOfTower(me.x + ivx * kbSpeed * dt, me.y + ivy * kbSpeed * dt);
+        if (Math.abs(ivx) > 0.08) me.facing = ivx < 0 ? -1 : 1;
+        me.x = nx;
+        me.y = ny;
+        me.homeX = nx;
+        me.homeY = ny;
+        me.waypoints = [];
+        me.moving = true;
+        me.walkPhase += dt * 15.5;
+        me.dustCooldown -= dt;
+        if (me.dustCooldown <= 0) {
+          spawnDustPuff(me.x, me.y);
+          me.dustCooldown = 0.16;
+        }
+        const near = findNearestShop(me.x, me.y, 11.5);
+        if (near && near !== gs.player.selectedDestination && near !== sceneState.lastAutoSelectKey) {
+          sceneState.lastAutoSelectKey = near;
+          if (typeof ctx.onSelectMarket === 'function') {
+            ctx.onSelectMarket(near);
+            audioAPI.play('dial');
+          }
+        } else if (!near) {
+          sceneState.lastAutoSelectKey = null;
+        }
+      }
+    }
+
+    // 2. Step all actors' waypoint walks, arrival hops & cozy rival strolling
+    let playerMoved = false;
+    sceneState.actors.forEach((actor) => {
+      const kbDrivingMe = actor.isMe && phase === 1 && hasSteer;
+      if (!kbDrivingMe) {
+        if (actor.waypoints.length > 0) {
+          const [tx, ty] = actor.waypoints[0];
+          const dx = tx - actor.x;
+          const dy = ty - actor.y;
+          const dist = Math.hypot(dx, dy);
+          const step = actor.speed * dt;
+          if (Math.abs(dx) > 0.25) actor.facing = dx < 0 ? -1 : 1;
+          if (dist <= step) {
+            actor.x = tx;
+            actor.y = ty;
+            actor.waypoints.shift();
+            if (actor.waypoints.length === 0) {
+              actor.moving = false;
+              actor.hopPulse = 1.0;
+              if (typeof actor.onArrive === 'function') {
+                const cb = actor.onArrive;
+                actor.onArrive = null;
+                cb(actor.id);
               }
-              hideTooltip();
-            });
-            layer.appendChild(node);
-            sceneState.badgeNodes[key] = node;
-          }
-
-          const meta = getMarketMeta(key);
-          const need = normalizeMarketNeed(rawNeeds, key);
-          const isSel = key === selectedDest;
-          const accentHex = '#' + (meta.color || 0xdcb35c).toString(16).padStart(6, '0');
-          const shortTitle = stage.isMobile && key === 'island' ? 'Bến Thành' : meta.short;
-          const sig = `${key}|${isSel}|${meta.cost}|${need.count}|${shortTitle}|${stage.isMobile ? 'm' : 'd'}`;
-          if (node.dataset.sig !== sig) {
-            node.dataset.sig = sig;
-            node.className = 'vdb-3d-market-pill' + (isSel ? ' is-selected' : '');
-            node.style.setProperty('--pill-accent', accentHex);
-            node._parts.labelSpan.textContent = `${isSel ? '✓ ' : ''}${meta.emoji} ${shortTitle}`;
-            node._parts.costSpan.textContent = key === 'island' ? (stage.isMobile ? '' : '$0') : `$${meta.cost}`;
-            node._parts.costSpan.style.display = (stage.isMobile && key === 'island') ? 'none' : 'inline';
-            if (need.count > 0) {
-              node._parts.needSpan.textContent = stage.isMobile ? `×${need.count}` : `🎯 ×${need.count}`;
-              node._parts.needSpan.style.display = 'inline-block';
-            } else {
-              node._parts.needSpan.textContent = '';
-              node._parts.needSpan.style.display = 'none';
+              if (actor.isMe) {
+                const near = findNearestShop(actor.x, actor.y, 12.5);
+                if (near && SHOP_MAP_META[near]) {
+                  setActorSpeech(actor, `Tới ${SHOP_MAP_META[near].short}! ✨`);
+                }
+              }
+            }
+          } else {
+            actor.x += (dx / dist) * step;
+            actor.y += (dy / dist) * step;
+            actor.moving = true;
+            actor.walkPhase += dt * 15;
+            actor.dustCooldown -= dt;
+            if (actor.dustCooldown <= 0) {
+              spawnDustPuff(actor.x, actor.y);
+              actor.dustCooldown = 0.17;
             }
           }
-
-          proj.copy(zone.badgeAnchor).project(camera);
-          if (proj.z >= 1 || proj.z <= -1) {
-            node.style.display = 'none';
-            return;
-          }
-          const rawSx = (proj.x * 0.5 + 0.5) * stage.vw;
-          const rawSy = (-proj.y * 0.5 + 0.5) * stage.vh;
-          if (!stage.isMobile && (rawSx < 16 || rawSx > stage.vw - 16 || rawSy < minY - 12 || rawSy > maxY + 12)) {
-            node.style.display = 'none';
-            return;
-          }
-          node.style.display = 'inline-flex';
-          const nr = node.getBoundingClientRect();
-          placedP1.push({
-            node,
-            x: clamp(rawSx, 6, stage.vw - 6),
-            y: clamp(rawSy, minY, maxY),
-            w: Math.ceil(nr.width) || node.offsetWidth || (stage.isMobile ? 96 : 126),
-            h: Math.ceil(nr.height) || node.offsetHeight || (stage.isMobile ? 30 : 28),
-          });
-        });
-
-        let p1MinX = stage.isMobile ? 6 : (stage.leftPx + 10);
-        let p1MaxX = stage.isMobile ? (stage.vw - 6) : (stage.rightPx - 10);
-        if (!stage.isMobile && p1MaxX < p1MinX + 180) {
-          p1MinX = 16;
-          p1MaxX = stage.vw - 16;
-        }
-        const p1Gap = stage.isMobile ? (stage.vw < 360 ? 4 : 5) : 6;
-        separate2DPills(placedP1, p1MinX, p1MaxX, minY, maxY, p1Gap);
-        placedP1.forEach(it => {
-          it.node.style.transform = `translate3d(${Math.round(it.x)}px, ${Math.round(it.y)}px, 0) translate(-50%, -50%)`;
-        });
-        return;
-      }
-
-      // Phase 2: Direct 3D Card/Shelf Plaques (Regular Markets) OR 5 Island Service Plaques
-      if (phase === 2) {
-        hideAllZoneBadges();
-        hideDesktopDirectPills();
-        const activeData = getActiveMarketDataSafe();
-        const shopKey = (activeData && activeData.shopKey) || currentLoc;
-        if (!shopKey) return;
-        if (shopKey === 'island') {
-          renderDesktopPhase2IslandPills(layer, stage, camera, THREE, activeData);
+          if (actor.isMe) playerMoved = true;
         } else {
-          renderDesktopPhase2MarketPills(layer, stage, camera, THREE, shopKey, activeData);
+          actor.moving = false;
+          // Cozy ambient town strolling for idle AI rivals in Phase 1 (paused during 3-2-1-GO or once locked at chosen stall!)
+          const cdActive = sceneState.goCountdownActive || (ctx && typeof ctx.isPhase1CountdownActive === 'function' && ctx.isPhase1CountdownActive());
+          const readyLocked = actor.el && actor.el.classList.contains('is-p1-ready');
+          if (!actor.isMe && phase === 1 && !cdActive && !readyLocked && !prefersReducedMotion() && nowMs >= actor.nextStrollAt) {
+            actor.nextStrollAt = nowMs + 4200 + Math.random() * 5200;
+            const sx = actor.homeX + (Math.random() - 0.5) * 5.2;
+            const sy = actor.homeY + (Math.random() - 0.5) * 3.4;
+            const [wx, wy] = pushOutOfTower(sx, sy);
+            actor.speed = 9.5;
+            actor.waypoints = [[wx, wy]];
+          }
         }
-        return;
+      } else {
+        playerMoved = true;
       }
 
-      // Phase 3: clean uncluttered 3D board while cooking
-      hideAllZoneBadges();
-      hideDesktopDirectPills();
-      return;
+      if (actor.hopPulse > 0) {
+        actor.hopPulse = Math.max(0, actor.hopPulse - dt * 2.8);
+      }
+      applyActorDom(actor, nowMs);
+    });
+
+    if (playerMoved && gs) {
+      updateTownGpsSvg(gs);
+      const b = getPanBounds();
+      const me = pId ? sceneState.actors.get(pId) : null;
+      if (me && b.isPortrait && b.maxPanX > 4 && !sceneState.dragActive) {
+        const desired = clamp((b.drawW / 2) - (me.x / 100) * b.drawW, -b.maxPanX, b.maxPanX);
+        sceneState.portraitPanX += (desired - sceneState.portraitPanX) * Math.min(1, dt * 6);
+        syncTownCoverLayout();
+      }
     }
 
-    // FALLBACK (only when open stage height < 136px, e.g. full Mat Drawer open): non-blocking indicator badges
-    hideDesktopDirectPills();
-    Object.keys(sceneState.marketZones).forEach(key => {
-      const zone = sceneState.marketZones[key];
-      let node = sceneState.badgeNodes[key];
-      if (!node || !node.isConnected || node.tagName !== 'DIV') {
-        if (node && node.parentNode) node.parentNode.removeChild(node);
-        node = document.createElement('div');
-        node.className = 'vdb-3d-badge';
-        node.dataset.market = key;
-        layer.appendChild(node);
-        sceneState.badgeNodes[key] = node;
+    sceneState.actorRaf = requestAnimationFrame(stepActorsFrame);
+  }
+
+  function ensureActorLoopRunning() {
+    if (!HAS_DOM || sceneState.actorRaf) return;
+    if (!sceneState.stageRoot) return;
+    sceneState.lastFrameTs = 0;
+    sceneState.actorRaf = requestAnimationFrame(stepActorsFrame);
+  }
+
+  function stopActorLoop() {
+    if (sceneState.actorRaf) {
+      cancelAnimationFrame(sceneState.actorRaf);
+      sceneState.actorRaf = 0;
+    }
+    sceneState.lastFrameTs = 0;
+    sceneState.keysDown.clear();
+  }
+
+  function chefPortraitSrc(chef) {
+    const raw = (chef && (chef.powerChefId || chef.portraitId || chef.id)) || 'lola';
+    const id = KNOWN_CHEF_IDS.includes(raw) ? raw : 'lola';
+    return `./images/chefs/${id}.webp`;
+  }
+
+  function dishImageSrc(rec) {
+    if (rec && rec.id) {
+      const base = String(rec.id).replace(/(_[a-z0-9]+){2}$/i, '');
+      // Prefer canonical id when available via helper
+      if (sceneState.interactiveCtx && typeof sceneState.interactiveCtx.getDishWebp === 'function') {
+        return sceneState.interactiveCtx.getDishWebp(rec);
       }
+      return `./images/dishes/${base}.webp`;
+    }
+    return './images/dishes/rec_banhmi.webp';
+  }
 
-      const need = normalizeMarketNeed(rawNeeds, key);
-      let text = '';
-      let cls = '';
+  function getMatchListForCard(ctx, chef, card) {
+    if (!ctx || !card || typeof ctx.getRecipeMatchesForCard !== 'function') return [];
+    try { return ctx.getRecipeMatchesForCard(chef, card) || []; } catch (_) { return []; }
+  }
 
-      if (phase === 1) {
-        if (key === selectedDest) {
-          text = need.count > 0 ? `✓ ĐÃ CHỌN · 🎯 ×${need.count}` : '✓ ĐÃ CHỌN';
-          cls = 'is-selected';
-        } else if (need.count > 0) {
-          text = `🎯 ×${need.count}`;
-          cls = 'is-need';
+  // ---- RENDER SCENE 1: LIVING 2.5D TOWN MAP ----
+  function renderTownScene(ctx, gs) {
+    if (!sceneState.townPinsEl || !sceneState.townSvgEl) return;
+    const entitiesEl = sceneState.townPinsEl.querySelector('#v25-map-entities');
+    if (!entitiesEl) return;
+    const p = gs.player;
+    const phase = gs.phase || 1;
+    const selKey = p.selectedDestination || 'fruit';
+    const isClosed = (k) => (gs.closedMarkets || []).includes(k);
+    const evDeltaOf = (k) => (typeof ctx.getEventPriceDelta === 'function' ? ctx.getEventPriceDelta(k) : 0);
+    const gCost = typeof ctx.getEffectiveGarbageCost === 'function' ? ctx.getEffectiveGarbageCost() : 100;
+    const chocVal = typeof ctx.getEffectiveChocolateValue === 'function' ? ctx.getEffectiveChocolateValue() : 500;
+    const hasChoc = (p.inventory || []).some(i => i && i.type === 'chocolate');
+
+    // 1. Update live SVG Waypoint Ring + Curved Golden GPS Footpath Arrow from actor's live feet
+    sceneState.gpsCacheSig = '';
+    updateTownGpsSvg(gs);
+
+    // 2. Render 7 Interactive Shop Building Hit-Zones + Game POI Markers
+    const htmlParts = [];
+    const compassParts = [];
+
+    for (const key of SHOP_ORDER) {
+      const meta = SHOP_MAP_META[key];
+      const market = gs.markets && gs.markets[key];
+      const closed = isClosed(key);
+      const isSelected = phase === 1 && selKey === key;
+      const isPlayerHere = phase >= 2 && (p.deliveryMarket || p.currentLocation) === key;
+
+      // Compute quest matches & live stock bubbles
+      let firstMatchDish = null;
+      let matchCount = 0;
+      let hasSpecialBonus = false;
+      let stockHtml = '';
+
+      if (key !== 'island' && market) {
+        const cards = market.cards || [];
+        const orbs = [];
+        for (let i = 0; i < cards.length; i++) {
+          const c = cards[i];
+          if (!c) {
+            orbs.push(`<span class="v25-stock-orb is-empty" title="Đã hết hôm nay">·</span>`);
+            continue;
+          }
+          const holder = c.claimedBy && typeof ctx.getClaimHolder === 'function' ? ctx.getClaimHolder(c) : null;
+          const matches = !c.claimedBy ? getMatchListForCard(ctx, p, c) : [];
+          if (matches.length > 0) {
+            matchCount++;
+            if (!firstMatchDish) firstMatchDish = matches[0];
+          }
+          if (key === 'mystery' && !c.claimedBy && ['wine', 'secret_sauce', 'wild', 'chocolate', 'tofu'].includes(c.type)) {
+            hasSpecialBonus = true;
+          }
+          const cls = holder === p
+            ? 'is-mine'
+            : holder
+              ? 'is-rival'
+              : c.claimedBy
+                ? 'is-empty'
+                : matches.length > 0
+                  ? 'is-wanted'
+                  : '';
+          const tip = holder ? `${c.name} (${holder.short || holder.name} đang giữ)` : `${c.name}`;
+          orbs.push(`<span class="v25-stock-orb ${cls}" title="${esc(tip)}">${esc(c.emoji || '🍲')}</span>`);
         }
-      } else if (phase === 2 && key === currentLoc) {
-        text = need.count > 0 ? `📍 ĐANG Ở ĐÂY · 🎯 ×${need.count}` : '📍 ĐANG Ở ĐÂY';
-        cls = 'is-active';
+        stockHtml = `<div class="v25-poi-stock">${orbs.join('')}</div>`;
       }
 
-      if (!text || stage.openH < 64) {
-        node.style.display = 'none';
-        return;
+      // Price / status badge
+      let priceBadge = '';
+      if (key === 'island') {
+        priceBadge = `<span class="v25-poi-price is-hub">${gCost === 0 ? 'Rác $0 • Nâng Cấp' : 'Nâng Cấp • Rác'}</span>`;
+      } else if (market) {
+        const d = evDeltaOf(key);
+        const eff = d < 0 ? Math.max(50, market.cost + d) : market.cost + d;
+        const saleCls = d < 0 ? ' is-sale' : d > 0 ? ' is-hike' : '';
+        priceBadge = `<span class="v25-poi-price${saleCls}">$${eff}</span>`;
       }
 
-      proj.copy(zone.badgeAnchor).project(camera);
-      if (proj.z >= 1 || proj.z <= -1) {
-        node.style.display = 'none';
-        return;
+      // Quest / Alert floating pointer above shop
+      let beaconHtml = '';
+      let compassMini = '';
+      if (closed) {
+        beaconHtml = `<div class="v25-poi-beacon is-closed">🛑 PHONG TỎA VSATTP</div>`;
+        compassMini = `<span class="v25-c-badge is-red">🛑</span>`;
+      } else if (key === 'island' && hasChoc) {
+        beaconHtml = `<div class="v25-poi-beacon is-emerald">🍫 BÁN SÔ-CÔ-LA +$${chocVal}</div>`;
+        compassMini = `<span class="v25-c-badge is-green">🍫</span>`;
+      } else if (key === 'island' && ((p.garbage || 0) >= 2 || (gCost === 0 && (p.garbage || 0) >= 1))) {
+        beaconHtml = `<div class="v25-poi-beacon is-teal">${gCost === 0 ? '♻️ ĐỔ RÁC MIỄN PHÍ!' : `🧹 DỌN ${p.garbage} RÁC`}</div>`;
+        compassMini = `<span class="v25-c-badge is-teal">🧹</span>`;
+      } else if (matchCount > 0 && firstMatchDish) {
+        const shortDish = String(firstMatchDish).split(' ').slice(0, 2).join(' ');
+        beaconHtml = `<div class="v25-poi-beacon is-quest">🎯 CẦN CHO ${esc(shortDish.toUpperCase())}!</div>`;
+        compassMini = `<span class="v25-c-badge is-gold">🎯</span>`;
+      } else if (hasSpecialBonus) {
+        beaconHtml = `<div class="v25-poi-beacon is-purple">✨ ĐỒ HIẾM HUYỀN BÍ</div>`;
+        compassMini = `<span class="v25-c-badge is-purple">✨</span>`;
       }
 
-      const sx = (proj.x * 0.5 + 0.5) * stage.vw;
-      const sy = (-proj.y * 0.5 + 0.5) * stage.vh;
+      const topCls = key === 'fruit'
+        ? ' v25-poi-top-fruit'
+        : key === 'carbs'
+          ? ' v25-poi-top-carbs'
+          : key === 'island'
+            ? ' v25-poi-top-island'
+            : key === 'dairy'
+              ? ' v25-poi-top-dairy'
+              : '';
 
-      if (sx < 34 || sx > stage.vw - 34 || sy < minY || sy > maxY) {
-        node.style.display = 'none';
-        return;
+      // Large transparent building click area
+      htmlParts.push(`
+        <button type="button" class="v25-building-hit ${isSelected ? 'is-targeted' : ''} ${closed ? 'is-closed' : ''}"
+          data-shop-key="${key}"
+          style="left:${meta.hit[0]}%; top:${meta.hit[1]}%;"
+          aria-label="Chọn ${esc(meta.short)}"></button>
+        <div class="v25-shop-poi${topCls}${isSelected ? ' is-targeted' : ''}${isPlayerHere ? ' is-here' : ''}${closed ? ' is-closed' : ''}"
+          data-shop-key="${key}"
+          style="left:${meta.poi[0]}%; top:${meta.poi[1]}%; --accent:${meta.accent};">
+          ${beaconHtml}
+          <div class="v25-poi-signboard">
+            <span class="v25-poi-name">${meta.icon} ${esc(meta.short)}</span>
+            ${priceBadge}
+          </div>
+          ${stockHtml}
+        </div>
+      `);
+
+      compassParts.push(`
+        <button type="button" class="v25-compass-btn${isSelected || isPlayerHere ? ' is-active' : ''}"
+          data-compass-key="${key}" title="${esc(meta.short)}">
+          <span>${meta.icon}</span>
+          ${compassMini}
+        </button>
+      `);
+    }
+
+    // 3. Sync ALL Active Chefs (4–8 players) into Persistent Animated 2.5D Character Models
+    const chefs = typeof ctx.allChefs === 'function' ? ctx.allChefs() : [p, ...(gs.rivals || [])];
+    const activeIds = new Set();
+    const byLoc = {};
+    chefs.forEach(c => {
+      if (!c) return;
+      activeIds.add(String(c.id));
+      const loc = c.currentLocation && SHOP_MAP_META[c.currentLocation] ? c.currentLocation : 'island';
+      if (!byLoc[loc]) byLoc[loc] = [];
+      byLoc[loc].push(c);
+    });
+
+    // Remove stale actors (e.g., player changed roster on new game)
+    sceneState.actors.forEach((act, id) => {
+      if (!activeIds.has(id)) {
+        act.el?.remove();
+        sceneState.actors.delete(id);
       }
-
-      node.textContent = text;
-      node.className = 'vdb-3d-badge ' + cls;
-      node.style.display = 'inline-flex';
-      node.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0) translate(-50%, -100%)`;
-    });
-  }
-
-  function scheduleBadgeProjection() {
-    if (!HAS_DOM || sceneState.overlayRafPending) return;
-    sceneState.overlayRafPending = true;
-    requestAnimationFrame(() => {
-      sceneState.overlayRafPending = false;
-      projectMarketBadges();
-    });
-  }
-
-  function syncBoardOverlays() {
-    const ctx = sceneState.ctx;
-    if (!ctx) return;
-    const phase = getPhaseSafe();
-    const currentLoc = getCurrentLocationSafe();
-
-    ensureSceneColorTexturesSRGB(ctx, false);
-    syncServiceBellVisibility();
-    updateMarketGlowRings();
-    setActiveMarketTilt(phase === 2 ? currentLoc : null);
-    projectMarketBadges();
-    if (ctx.requestRender) ctx.requestRender(2);
-  }
-
-  function setupCardHoverHighlight(ctx) {
-    const { THREE, scene, camera, renderer, interactive3DCards, interactive3DShelves, requestRender } = ctx;
-    if (!renderer || !renderer.domElement || !camera || sceneState.interactionBound) return;
-    sceneState.interactionBound = true;
-
-    // Reusable golden emissive border ring frame snapped around hovered card/shelf
-    const frameGroup = new THREE.Group();
-    frameGroup.name = 'VdbHoverHighlightFrame';
-    frameGroup.visible = false;
-    frameGroup.userData.isDecorative = true;
-
-    const frameMat = new THREE.MeshBasicMaterial({
-      color: 0xfde047,
-      transparent: true,
-      opacity: 0.92,
-    });
-    const glowMat = new THREE.MeshBasicMaterial({
-      color: 0xf59e0b,
-      transparent: true,
-      opacity: 0.28,
-      side: THREE.DoubleSide,
-      depthWrite: false,
     });
 
-    const barTop = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.05, 0.07), frameMat);
-    barTop.position.set(0, 0.04, -0.99);
-    const barBot = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.05, 0.07), frameMat);
-    barBot.position.set(0, 0.04, 0.99);
-    const barL = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.05, 2.04), frameMat);
-    barL.position.set(-0.78, 0.04, 0);
-    const barR = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.05, 2.04), frameMat);
-    barR.position.set(0.78, 0.04, 0);
-    const underGlow = new THREE.Mesh(new THREE.PlaneGeometry(1.78, 2.24), glowMat);
-    underGlow.rotation.x = -Math.PI / 2;
-    underGlow.position.y = -0.02;
+    const readyIds = new Set([
+      ...((typeof ctx.getPhase1ReadyIds === 'function' ? ctx.getPhase1ReadyIds() : []) || []).map(String),
+      ...((window.__hpvnRivalMeta && Array.isArray(window.__hpvnRivalMeta.dialReady) ? window.__hpvnRivalMeta.dialReady : []) || []).map(String),
+    ]);
 
-    frameGroup.add(barTop, barBot, barL, barR, underGlow);
-    scene.add(frameGroup);
-    sceneState.hoverFrame = frameGroup;
+    Object.entries(byLoc).forEach(([loc, list]) => {
+      list.forEach((chef, idx) => {
+        const isMe = chef === p || chef.id === p.id;
+        const [tx, ty] = getActorTargetPos(loc, idx);
+        const existed = sceneState.actors.has(String(chef.id));
+        const actor = ensureActorDom(chef, isMe, tx, ty);
+        if (!actor) return;
 
-    const ray = new THREE.Raycaster();
-    const ptr = new THREE.Vector2();
+        const isP1Ready = phase === 1 && readyIds.has(String(chef.id));
+        actor.el.classList.toggle('is-p1-ready', isP1Ready);
 
-    function setEmissive(mesh, hex, intensity) {
-      if (!mesh || !mesh.material) return;
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      mats.forEach(m => {
-        if (m && m.emissive && typeof m.emissive.setHex === 'function') {
-          m.emissive.setHex(hex);
-          m.emissiveIntensity = intensity;
+        // If location changed (e.g. Wok Away, Day transition, Online sync), walk smoothly along streets!
+        if (existed && actor.lastLoc !== loc) {
+          actor.lastLoc = loc;
+          walkActorToShop(chef.id, loc, { clusterIdx: idx, speed: 34 });
         }
+
+        let speech = '';
+        if (phase === 1) {
+          if (isMe) {
+            if (isP1Ready) {
+              speech = '✓ Đã bấm ĐI CHỢ! ⏳';
+            } else {
+              const targetMeta = SHOP_MAP_META[selKey];
+              speech = targetMeta ? `Đi ${targetMeta.short}! 🛵` : '';
+            }
+          } else {
+            if (isP1Ready) {
+              speech = '✓ Đã vào chợ!';
+            } else if (actor.moving && chef.selectedDestination && SHOP_MAP_META[chef.selectedDestination]) {
+              const bm = SHOP_MAP_META[chef.selectedDestination];
+              speech = `${bm.icon} Chạy ${bm.short}! 🏃`;
+            } else if (actor.speechEl && actor.speechEl.style.display !== 'none' && actor.speechEl.textContent && !actor.speechEl.textContent.includes('🏃')) {
+              speech = actor.speechEl.textContent;
+            }
+          }
+        } else if (!isMe && phase === 2 && chef.currentLocation === p.currentLocation && loc !== 'island') {
+          speech = 'Tranh mua nè! ⚔️';
+        }
+        setActorSpeech(actor, speech);
+      });
+    });
+
+    sceneState.gpsCacheSig = '';
+    updateTownGpsSvg(gs);
+    ensureActorLoopRunning();
+
+    // If user clicked "Xem Phố" while in Phase 2, show a convenient floating return-to-stall pill
+    if (phase === 2 && sceneState.phase2GlanceMap) {
+      const curMeta = SHOP_MAP_META[p.deliveryMarket || p.currentLocation] || SHOP_MAP_META.chop;
+      htmlParts.push(`
+        <button type="button" class="v25-back-to-stall-btn" id="v25-btn-return-stall">
+          ↩️ Quay Lại ${curMeta.icon} ${esc(curMeta.short)}
+        </button>
+      `);
+    }
+
+    entitiesEl.innerHTML = htmlParts.join('');
+    if (sceneState.compassEl) {
+      sceneState.compassEl.innerHTML = compassParts.join('');
+    }
+
+    // Bind shop click events -> walk player character directly to that shop along Saigon streets!
+    entitiesEl.querySelectorAll('[data-shop-key]').forEach(el => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (sceneState.dragMoved || sceneState.goCountdownActive) return;
+        if (typeof ctx.isPhase1CountdownActive === 'function' && ctx.isPhase1CountdownActive()) return;
+        const key = el.getAttribute('data-shop-key');
+        if (phase === 1 && typeof ctx.onSelectMarket === 'function') {
+          if (ctx.onSelectMarket(key) === false) return;
+          audioAPI.play('dial');
+          walkActorToShop(p.id, key, { speed: 34 });
+          panTownToShop(key);
+        } else if (phase === 2 && key === (p.deliveryMarket || p.currentLocation)) {
+          sceneState.phase2GlanceMap = false;
+          syncBoardOverlays();
+        }
+      });
+    });
+
+    const retBtn = entitiesEl.querySelector('#v25-btn-return-stall');
+    if (retBtn) {
+      retBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sceneState.phase2GlanceMap = false;
+        syncBoardOverlays();
       });
     }
 
-    function clearCardHover() {
-      const prev = sceneState.hoveredObj;
-      if (!prev) return;
-      if (prev.userData._aaaHoverKind === 'card') {
-        const restY = prev.userData._aaaBaseY !== undefined ? prev.userData._aaaBaseY : sceneState.hoveredRestY;
-        if (restY !== null && restY !== undefined) prev.position.y = restY;
-      }
-      setEmissive(prev, 0x000000, 0);
-      prev.userData._aaaHoverKind = null;
-      sceneState.hoveredObj = null;
-      sceneState.hoveredRestY = null;
-      frameGroup.visible = false;
-      frameGroup.rotation.x = 0;
-    }
-
-    function clearAllHover() {
-      const hadAnything = Boolean(sceneState.hoveredObj || sceneState.hoveredMarketKey);
-      clearCardHover();
-      if (sceneState.hoveredMarketKey) {
-        sceneState.hoveredMarketKey = null;
-        updateMarketGlowRings();
-      }
-      hideTooltip();
-      renderer.domElement.style.cursor = '';
-      if (hadAnything && requestRender) requestRender(2);
-    }
-
-    function onPointerMove(e) {
-      // Desktop hover only — skip touch events for mobile performance
-      if (e.pointerType === 'touch') return;
-      const now = performance.now();
-      if (now - sceneState.hoverLastCheck < 38) return;
-      sceneState.hoverLastCheck = now;
-
-      if (e.target !== renderer.domElement || isModalOpenSafe()) {
-        clearAllHover();
-        return;
-      }
-
-      const rect = renderer.domElement.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      ptr.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      ptr.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      ray.setFromCamera(ptr, camera);
-
-      const phase = getPhaseSafe();
-
-      // Hovering visible 3D Brass Service Bell (Mobile or Peek 3D mode)
-      if (sceneState.serviceBellGroup && sceneState.serviceBellGroup.visible) {
-        if (ray.intersectObject(sceneState.serviceBellGroup, true).length > 0) {
-          clearCardHover();
-          if (sceneState.hoveredMarketKey) {
-            sceneState.hoveredMarketKey = null;
-            updateMarketGlowRings();
+    if (sceneState.compassEl) {
+      sceneState.compassEl.querySelectorAll('[data-compass-key]').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (sceneState.goCountdownActive) return;
+          if (typeof ctx.isPhase1CountdownActive === 'function' && ctx.isPhase1CountdownActive()) return;
+          const key = btn.getAttribute('data-compass-key');
+          panTownToShop(key);
+          if (phase === 1 && typeof ctx.onSelectMarket === 'function') {
+            if (ctx.onSelectMarket(key) === false) return;
+            audioAPI.play('dial');
+            walkActorToShop(p.id, key, { speed: 34 });
           }
-          showTooltip(e.clientX, e.clientY, '🛎️ Chuông Bếp', 'Bấm để Đi Chợ / Kết Thúc Lượt', '');
-          renderer.domElement.style.cursor = 'pointer';
+        });
+      });
+    }
+
+    if (!sceneState.portraitPanAutoInit) {
+      sceneState.portraitPanAutoInit = true;
+      panTownToShop(selKey);
+    } else {
+      syncTownCoverLayout();
+    }
+  }
+
+  // ---- RENDER SCENE 2: BESPOKE 2.5D STALL COUNTER (ZERO CARDS!) ----
+  function renderStallScene(ctx, gs) {
+    if (!sceneState.stallStageEl || !sceneState.stallBgEl) return;
+    const p = gs.player;
+    const shopKey = p.deliveryMarket || p.currentLocation || 'fruit';
+    const meta = SHOP_MAP_META[shopKey] || SHOP_MAP_META.fruit;
+    const market = gs.markets && gs.markets[shopKey];
+    if (!market) return;
+
+    // Swap backdrop image smoothly to exact stall's painted art
+    const targetSrc = SCENE_ASSETS.stalls[shopKey] || SCENE_ASSETS.stalls.chop;
+    if (sceneState.stallBgEl.getAttribute('src') !== targetSrc) {
+      sceneState.stallBgEl.setAttribute('src', targetSrc);
+    }
+
+    const isClosed = (gs.closedMarkets || []).includes(shopKey);
+    const evDelta = typeof ctx.getEventPriceDelta === 'function' ? ctx.getEventPriceDelta(shopKey) : 0;
+    const effBase = evDelta < 0 ? Math.max(50, market.cost + evDelta) : market.cost + evDelta;
+
+    // Check rivals sharing this stall
+    const rivalsHere = (gs.rivals || []).filter(r => r && r.currentLocation === shopKey);
+    const isRegular = shopKey !== 'island' && shopKey !== 'mystery';
+    const canWokAway = isRegular && rivalsHere.length > 0
+      && typeof ctx.canUseWokAway === 'function' && ctx.canUseWokAway();
+    const hasSurcharge = isRegular && rivalsHere.length > 0
+      && typeof ctx.hasSurchargePower === 'function' && ctx.hasSurchargePower();
+    const deliveryMarkets = typeof ctx.getDeliveryOptions === 'function' ? ctx.getDeliveryOptions() : null;
+
+    // 1. TOP AWNING BEAM: Centered Carved Indochine Signboard + Compact Rival Duel Chip (Zero overlap with left rival rail!)
+    let rivalDuelHtml = '';
+    if (shopKey !== 'island' && rivalsHere.length > 0) {
+      const leadRival = rivalsHere[0];
+      const moreCount = rivalsHere.length > 1 ? ` +${rivalsHere.length - 1}` : '';
+      rivalDuelHtml = `
+        <div class="v25-counter-rival" title="${esc(leadRival.name)} đang đứng chung sạp cạnh tranh nguyên liệu">
+          <img class="v25-counter-rival-sprite" src="${chefSpriteSrc(leadRival)}" alt="${esc(leadRival.name)}" onerror="this.src='${chefPortraitSrc(leadRival)}'"/>
+          <div class="v25-counter-rival-meta">
+            <span class="v25-duel-badge">⚔️ TRANH SẠP${moreCount}</span>
+            <span class="v25-rival-quote">${esc(leadRival.short || leadRival.name)}</span>
+          </div>
+          ${canWokAway ? `<button type="button" class="v25-wok-btn" id="v25-btn-wok">🔥 Đuổi Chợ</button>` : ''}
+        </div>
+      `;
+    }
+
+    let deliveryHtml = '';
+    if (deliveryMarkets && deliveryMarkets.length > 0) {
+      deliveryHtml = `
+        <div class="v25-delivery-bar">
+          <span class="v25-deliv-lbl">🛵 Giao Hàng:</span>
+          ${deliveryMarkets.map(dk => {
+            const dm = SHOP_MAP_META[dk];
+            const active = dk === shopKey;
+            return `<button type="button" class="v25-deliv-chip${active ? ' is-active' : ''}" data-deliv-key="${dk}">${dm.icon} ${esc(dm.short)}</button>`;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    const priceChipHtml = shopKey !== 'island'
+      ? `<span class="v25-sign-price${evDelta < 0 ? ' is-sale' : evDelta > 0 ? ' is-hike' : ''}">$${effBase}</span>`
+      : '';
+    const surchargeBadgeHtml = hasSurcharge
+      ? `<span class="v25-sign-perk" title="Cô Ba thu thêm $50 mỗi lượt đối thủ mua tại sạp này">💰 +$50/lượt</span>`
+      : '';
+
+    // 2. CENTER WOODEN COUNTER ITEMS — AAA 2.5D PAINTED SPRITES ON WOVEN BAMBOO TRAYS!
+    let counterHtml = '';
+    if (isClosed && shopKey !== 'island') {
+      counterHtml = `
+        <div class="v25-closed-barricade">
+          <div class="v25-closed-tape">🛑 PHONG TỎA VSATTP • TẠM ĐÓNG CỬA TRỌN VÒNG NÀY 🛑</div>
+          <div class="v25-closed-sub">Không ai mua được thực phẩm ở sạp này hôm nay. Bạn vẫn có thể Trao Đổi hoặc tung Chiêu Trò ở thanh dưới!</div>
+        </div>
+      `;
+    } else if (shopKey === 'island') {
+      const gCount = p.garbage || 0;
+      const gCost = typeof ctx.getEffectiveGarbageCost === 'function' ? ctx.getEffectiveGarbageCost() : 100;
+      const aCost = typeof ctx.getEffectiveActionCost === 'function' ? ctx.getEffectiveActionCost() : 200;
+      const cVal = typeof ctx.getEffectiveChocolateValue === 'function' ? ctx.getEffectiveChocolateValue() : 500;
+      const chocCount = (p.inventory || []).filter(i => i && i.type === 'chocolate').length;
+      const dumpCount = (gs.dumpster || []).length;
+      const upgCount = (p.upgrades || []).length;
+
+      counterHtml = `
+        <div class="v25-island-stations">
+          <div class="v25-hub-station ${gCount > 0 ? 'is-hot' : ''}">
+            <div class="v25-hub-tag ${gCost === 0 ? 'is-green' : gCount > 0 ? 'is-red' : 'is-muted'}">${gCost === 0 ? '♻️ ĐỔ RÁC $0' : `🗑️ ${gCount} túi rác`}</div>
+            <div class="v25-platter-vis is-hub">
+              ${gCount > 0 ? '<div class="v25-platter-aura is-red"></div>' : ''}
+              <div class="v25-bamboo-tray is-hub"></div>
+              ${renderFoodArtHtml(PROP_ART.trash, '🧹', 'Dọn Rác Bếp')}
+            </div>
+            <div class="v25-platter-plate">
+              <div class="v25-item-name">Dọn Rác Bếp</div>
+              <div class="v25-hub-btns">
+                <button type="button" class="v25-buy-pill is-red" data-hub="dispose1" ${gCount > 0 && p.money >= gCost ? '' : 'disabled'}>Đổ 1 · $${gCost}</button>
+                ${gCount > 1 ? `<button type="button" class="v25-buy-pill is-amber" data-hub="disposeAll" ${p.money >= gCount * gCost ? '' : 'disabled'}>Sạch · $${gCount * gCost}</button>` : ''}
+              </div>
+              ${gCount > 0 && p.money >= gCost ? '<span class="v25-prox-key">Space</span>' : ''}
+            </div>
+          </div>
+
+          <div class="v25-hub-station">
+            <div class="v25-hub-tag is-amber">🛠️ ${upgCount}/4 Trang Bị</div>
+            <div class="v25-platter-vis is-hub">
+              <div class="v25-platter-aura is-gold"></div>
+              <div class="v25-bamboo-tray is-hub"></div>
+              ${renderFoodArtHtml(PROP_ART.upgrade, '🔥', 'Nâng Cấp Bếp')}
+            </div>
+            <div class="v25-platter-plate is-gold">
+              <div class="v25-item-name">Nâng Cấp Bếp</div>
+              <button type="button" class="v25-buy-pill is-amber" data-hub="upgrade">🛠️ Mở Cửa Hàng</button>
+              <span class="v25-prox-key">Space</span>
+            </div>
+          </div>
+
+          <div class="v25-hub-station">
+            <div class="v25-hub-tag is-purple">⚡ 1 lần/ngày</div>
+            <div class="v25-platter-vis is-hub">
+              <div class="v25-platter-aura is-purple"></div>
+              <div class="v25-bamboo-tray is-hub"></div>
+              ${renderFoodArtHtml(PROP_ART.action, '⚡', 'Học Chiêu Trò')}
+            </div>
+            <div class="v25-platter-plate is-purple">
+              <div class="v25-item-name">Học Chiêu Trò</div>
+              <button type="button" class="v25-buy-pill is-purple" data-hub="action">✨ Lấy Chiêu · $${aCost}</button>
+              <span class="v25-prox-key">Space</span>
+            </div>
+          </div>
+
+          <div class="v25-hub-station ${chocCount > 0 ? 'is-hot' : ''}">
+            <div class="v25-hub-tag ${chocCount > 0 ? 'is-green' : 'is-muted'}">${chocCount > 0 ? `🍫 Có ${chocCount} hộp!` : 'Cần Sô-cô-la'}</div>
+            <div class="v25-platter-vis is-hub">
+              ${chocCount > 0 ? '<div class="v25-platter-aura is-green"></div>' : ''}
+              <div class="v25-bamboo-tray is-hub"></div>
+              ${renderFoodArtHtml(PROP_ART.choc, '🍫', 'Bán Đặc Sản')}
+            </div>
+            <div class="v25-platter-plate${chocCount > 0 ? ' is-green' : ''}">
+              <div class="v25-item-name">Bán Đặc Sản</div>
+              <button type="button" class="v25-buy-pill" data-hub="choc" ${chocCount > 0 ? '' : 'disabled'}>💰 Bán +$${cVal}</button>
+              ${chocCount > 0 ? '<span class="v25-prox-key">Space</span>' : ''}
+            </div>
+          </div>
+
+          <div class="v25-hub-station">
+            <div class="v25-hub-tag is-teal">♻️ ${dumpCount} món · $0</div>
+            <div class="v25-platter-vis is-hub">
+              <div class="v25-bamboo-tray is-hub"></div>
+              ${renderFoodArtHtml(PROP_ART.dumpster, '🧺', 'Khay Đồ Bỏ')}
+            </div>
+            <div class="v25-platter-plate">
+              <div class="v25-item-name">Khay Đồ Bỏ</div>
+              <button type="button" class="v25-buy-pill is-teal" data-hub="dumpster">♻️ Nhặt Miễn Phí</button>
+              <span class="v25-prox-key">Space</span>
+            </div>
+          </div>
+        </div>
+      `;
+    } else {
+      // 3 Painterly 2.5D Ingredient Trays + 1 Covered Woven Bamboo Mystery Basket
+      const platters = (market.cards || []).map((card, idx) => {
+        if (!card) {
+          return `
+            <div class="v25-platter-slot is-empty">
+              <div class="v25-slot-tag-row"><span class="v25-float-tag is-muted">HẾT HÀNG</span></div>
+              <div class="v25-platter-vis"><div class="v25-bamboo-tray is-dim"></div><span class="v25-food-ico" style="opacity:0.2">🍽️</span></div>
+              <div class="v25-platter-plate is-dim"><div class="v25-item-name" style="opacity:0.55">Trống hôm nay</div></div>
+            </div>
+          `;
+        }
+        const holder = card.claimedBy && typeof ctx.getClaimHolder === 'function' ? ctx.getClaimHolder(card) : null;
+        const neededBy = getMatchListForCard(ctx, p, card);
+        const artUrl = ingredientSpriteSrc(card);
+
+        if (card.claimedBy && !holder) {
+          return `
+            <div class="v25-platter-slot is-empty">
+              <div class="v25-slot-tag-row"><span class="v25-float-tag is-muted">ĐÃ BÁN</span></div>
+              <div class="v25-platter-vis"><div class="v25-bamboo-tray is-dim"></div><div class="v25-food-dim">${renderFoodArtHtml(artUrl, card.emoji, card.name)}</div></div>
+              <div class="v25-platter-plate is-dim"><div class="v25-item-name" style="opacity:0.55">${esc(card.name)}</div></div>
+            </div>
+          `;
+        }
+        if (holder === p) {
+          return `
+            <div class="v25-platter-slot is-owned">
+              <div class="v25-slot-tag-row"><span class="v25-float-tag is-green">✓ ĐÃ BỎ GIỎ</span></div>
+              <div class="v25-platter-vis">
+                <div class="v25-platter-aura is-green"></div>
+                <div class="v25-bamboo-tray"></div>
+                ${renderFoodArtHtml(artUrl, card.emoji, card.name)}
+                <div class="v25-owned-stamp">✓</div>
+              </div>
+              <div class="v25-platter-plate is-green"><div class="v25-item-name">${esc(card.name)}</div><div class="v25-owned-sub">Đã mua · $${card.claimedBy.baseCost || card.cost}</div></div>
+            </div>
+          `;
+        }
+        if (holder) {
+          const base = card.claimedBy.baseCost || card.cost;
+          const isLocked = !!(card.claimedBy.fromAuction || card.claimedBy.locked);
+          return `
+            <div class="v25-platter-slot ${isLocked ? 'is-locked' : 'is-contested'}" data-slot-idx="${idx}"${isLocked ? '' : ' data-slot-action="snatch"'}>
+              <div class="v25-slot-tag-row"><span class="v25-float-tag is-red">${isLocked ? '🔒 ĐÃ CHỐT' : `⚔️ ${esc((holder.short || holder.name).toUpperCase())} GIỮ`}</span></div>
+              <div class="v25-platter-vis">
+                <div class="v25-platter-aura is-red"></div>
+                <div class="v25-bamboo-tray"></div>
+                ${renderFoodArtHtml(artUrl, card.emoji, card.name)}
+                <div class="v25-rival-lock"><img src="${chefPortraitSrc(holder)}" alt="${esc(holder.name)}"/></div>
+              </div>
+              <div class="v25-platter-plate is-red">
+                <div class="v25-item-name">${esc(card.name)}</div>
+                ${isLocked
+                  ? `<div class="v25-owned-sub" style="color:#fca5a5">🔒 ${esc(holder.short || holder.name)}</div>`
+                  : `<button type="button" class="v25-buy-pill is-red" data-slot-idx="${idx}" data-slot-action="snatch">⚔️ TRANH · $${base + 50}</button>`}
+                ${isLocked ? '' : '<span class="v25-prox-key">Space</span>'}
+              </div>
+            </div>
+          `;
+        }
+
+        const cost = typeof ctx.getCardCostFor === 'function' ? ctx.getCardCostFor(p, card, shopKey, false) : card.cost;
+        const shortDish = neededBy.length ? String(neededBy[0]).split(' ').slice(0, 2).join(' ') : '';
+        // AAA Visual Clarity: ONLY float high-signal tags (Quest Needed or Special) — NO redundant "Hàng tươi" clutter!
+        const tagHtml = neededBy.length
+          ? `<span class="v25-float-tag is-gold">🎯 CẦN CHO ${esc(shortDish.toUpperCase())}</span>`
+          : card.special
+            ? `<span class="v25-float-tag is-purple">✨ ĐẶC BIỆT</span>`
+            : '';
+        const discountSpan = cost !== card.cost ? ` <s style="opacity:0.65;font-weight:700">$${card.cost}</s>` : '';
+        const canAfford = (p.money || 0) >= cost;
+
+        return `
+          <div class="v25-platter-slot ${neededBy.length ? 'is-wanted' : ''}${canAfford ? '' : ' is-cant-afford'}" data-slot-idx="${idx}" data-slot-action="buy">
+            <div class="v25-slot-tag-row">${tagHtml}</div>
+            <div class="v25-platter-vis">
+              ${neededBy.length ? '<div class="v25-sunbeam"></div><div class="v25-platter-aura is-gold"></div>' : ''}
+              <div class="v25-bamboo-tray${neededBy.length ? ' is-gold' : ''}"></div>
+              ${renderFoodArtHtml(artUrl, card.emoji, card.name)}
+            </div>
+            <div class="v25-platter-plate${neededBy.length ? ' is-gold' : ''}">
+              <div class="v25-item-name">${esc(card.name)}</div>
+              ${card.special ? `<div class="v25-item-special">${esc(card.special)}</div>` : ''}
+              <button type="button" class="v25-buy-pill${neededBy.length ? ' is-gold-cta' : ''}" data-slot-idx="${idx}" data-slot-action="buy"><svg class="v25-btn-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h2l1.6 7h7.2l1.2-5H4.8"/><circle cx="6.5" cy="13" r="1.1" fill="currentColor"/><circle cx="11.5" cy="13" r="1.1" fill="currentColor"/></svg> BỎ GIỎ · $${cost}${discountSpan}</button>
+              <span class="v25-prox-key">Space</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      // 4th Object: Painted Covered Bamboo Mystery Basket
+      const shelfRem = typeof market.shelfCount === 'number'
+        ? market.shelfCount
+        : (Array.isArray(market.shelf) ? market.shelf.length : (market.shelfDeck || []).length);
+      const shelfCost = typeof ctx.getCardCostFor === 'function' ? ctx.getCardCostFor(p, { cost: market.cost, name: '' }, shopKey, true) : market.cost;
+      const basketHtml = `
+        <div class="v25-platter-slot is-basket-slot"${shelfRem > 0 ? ' data-slot-action="shelf"' : ''}>
+          <div class="v25-slot-tag-row"><span class="v25-float-tag is-purple">🧺 GIỎ BÍ MẬT · CÒN ${shelfRem}</span></div>
+          <div class="v25-platter-vis">
+            <div class="v25-platter-aura is-purple"></div>
+            <div class="v25-bamboo-tray is-purple"></div>
+            ${renderFoodArtHtml(PROP_ART.basket, '🧺', 'Giỏ Bí Mật')}
+          </div>
+          <div class="v25-platter-plate is-purple">
+            <div class="v25-item-name">Giỏ Bí Mật</div>
+            <div class="v25-item-special">Ngẫu nhiên • Không bị tranh</div>
+            <button type="button" class="v25-buy-pill is-amber" data-slot-action="shelf" ${shelfRem > 0 ? '' : 'disabled'}>${shelfRem > 0 ? `✨ MỞ GIỎ · $${shelfCost}` : 'HẾT ĐỒ'}</button>
+            ${shelfRem > 0 ? '<span class="v25-prox-key">Space</span>' : ''}
+          </div>
+        </div>
+      `;
+      counterHtml = `<div class="v25-counter-goods">${platters}${basketHtml}</div>`;
+    }
+
+    const p2Ratio = typeof ctx.getPhase2TimerRatio === 'function' ? ctx.getPhase2TimerRatio() : 1;
+    const p2Urgent = typeof ctx.isPhase2TimerUrgent === 'function' ? !!ctx.isPhase2TimerUrgent() : false;
+    sceneState.stallStageEl.innerHTML = `
+      <div class="v25-stall-top-row">
+        <div class="v25-stall-sign-wrap">
+          <div class="v25-stall-sign" style="--sign-bg:${meta.bannerBg}; --sign-acc:${meta.accent};">
+            <span class="v25-sign-rivet is-l" aria-hidden="true"></span>
+            <span class="v25-sign-rivet is-r" aria-hidden="true"></span>
+            <div class="v25-stall-sign-ico">${meta.icon}</div>
+            <div class="v25-stall-sign-title">${esc(meta.title)}</div>
+            ${priceChipHtml}
+            ${surchargeBadgeHtml}
+            <button type="button" class="v25-glance-map-btn" id="v25-btn-glance-map" title="Nhìn nhanh toàn cảnh khu phố">🗺️ Phố</button>
+            <div class="v25-stall-timer-bar" aria-hidden="true"><div class="v25-stall-timer-fill${p2Urgent ? ' is-urgent' : ''}" style="transform:scaleX(${clamp(p2Ratio, 0, 1).toFixed(4)})"></div></div>
+          </div>
+          ${deliveryHtml}
+        </div>
+        ${rivalDuelHtml}
+      </div>
+
+      ${counterHtml}
+    `;
+    // Reset proximity cache so .is-prox & [Space] keycap re-apply immediately on fresh DOM nodes
+    sceneState.stallProxKey = null;
+
+    // Wire events
+    sceneState.stallStageEl.querySelector('#v25-btn-glance-map')?.addEventListener('click', () => {
+      sceneState.phase2GlanceMap = true;
+      syncBoardOverlays();
+    });
+    sceneState.stallStageEl.querySelector('#v25-btn-wok')?.addEventListener('click', () => {
+      if (typeof ctx.onUseWokAway === 'function') ctx.onUseWokAway();
+    });
+    sceneState.stallStageEl.querySelectorAll('[data-deliv-key]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (typeof ctx.onSelectDeliveryMarket === 'function') ctx.onSelectDeliveryMarket(btn.getAttribute('data-deliv-key'));
+      });
+    });
+
+    // Hub buttons -> chef sprints over to that Ben Thanh station before triggering!
+    const hubAnchors = { dispose1: 0, disposeAll: 0, upgrade: 1, action: 2, choc: 3, dumpster: 4 };
+    const hubArt = { dispose1: PROP_ART.trash, disposeAll: PROP_ART.trash, upgrade: PROP_ART.upgrade, action: PROP_ART.action, choc: PROP_ART.choc, dumpster: PROP_ART.dumpster };
+    sceneState.stallStageEl.querySelectorAll('[data-hub]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const h = btn.getAttribute('data-hub');
+        const colIdx = hubAnchors[h] ?? 2;
+        dashStallPlayerTo(getStallSlotAnchorX(colIdx, true), hubArt[h] || '✨', () => {
+          if (h === 'dispose1' && ctx.onDisposeGarbage) ctx.onDisposeGarbage(1);
+          else if (h === 'disposeAll' && ctx.onDisposeGarbage) ctx.onDisposeGarbage('all');
+          else if (h === 'upgrade' && ctx.onBuyHub) ctx.onBuyHub('upgrade');
+          else if (h === 'action' && ctx.onBuyHub) ctx.onBuyHub('action');
+          else if (h === 'choc' && ctx.onSellChocolate) ctx.onSellChocolate();
+          else if (h === 'dumpster' && ctx.onBuyHub) ctx.onBuyHub('dumpster');
+        });
+      });
+    });
+
+    // Platter & Mystery Basket clicks -> chef sprints right up to that platter & grabs!
+    sceneState.stallStageEl.querySelectorAll('[data-slot-action]').forEach(el => {
+      el.addEventListener('click', (e) => {
+        if (e.currentTarget !== el || el.disabled) return;
+        e.stopPropagation();
+        const act = el.getAttribute('data-slot-action');
+        if (!act || act === 'none') return;
+        if (act === 'shelf') {
+          dashStallPlayerTo(getStallSlotAnchorX(3, false), PROP_ART.basket, () => {
+            if (typeof ctx.onBuyShelf === 'function') ctx.onBuyShelf(shopKey);
+          });
           return;
         }
+        const idx = Number(el.getAttribute('data-slot-idx'));
+        const card = market.cards && market.cards[idx];
+        if (!card) return;
+        cancelRivalTelegraph(idx);
+        dashStallPlayerTo(getStallSlotAnchorX(idx, false), ingredientSpriteSrc(card) || card.emoji || '🍲', () => {
+          if (act === 'buy' && typeof ctx.onBuyCounter === 'function') ctx.onBuyCounter(card, idx);
+          else if (act === 'snatch' && typeof ctx.onSnatchCounter === 'function') ctx.onSnatchCounter(card, idx);
+        });
+      });
+    });
+
+    // Re-apply any active rival telegraphs after re-render & sync live floor actors + proximity highlight!
+    sceneState.stallTelegraphs.forEach((t) => updateTelegraphSlotDom(t.slotIdx, t.elapsedMs / t.durationMs));
+    syncStallFloorActors(ctx, gs, shopKey, rivalsHere);
+    syncStallProximityDom();
+  }
+
+  // ---- RENDER SCENE 3: OVERCOOKED PLAYABLE INDOCHINE KITCHEN ARENA ----
+  function renderKitchenScene(ctx, gs) {
+    if (!sceneState.kitchenStageEl) return;
+    const p = gs.player;
+    const maxCook = typeof ctx.getCookLimit === 'function' ? ctx.getCookLimit(p) : 1;
+    const cooked = p.cookedToday || 0;
+    const activeWoks = getActiveWokCount();
+    const limitHit = cooked >= maxCook;
+    const rest = typeof ctx.restaurantOf === 'function' ? ctx.restaurantOf(p) : null;
+
+    ensureKitchenStateForDay(gs, maxCook);
+
+    // 1. LEFT: 2 PREP DISH STATIONS
+    const shortDishTitle = (name) => {
+      const parts = String(name || '').trim().split(/\s+/);
+      return parts.length > 3 ? parts.slice(0, 3).join(' ') : parts.join(' ');
+    };
+    const prepHtml = (p.activeRecipes || []).map((rec) => {
+      const addon = typeof ctx.eligibleAddonFor === 'function' ? ctx.eligibleAddonFor(p, rec) : null;
+      const useAddon = !!addon && !!(ctx.getAddonFlag && ctx.getAddonFlag(rec.id, !!addon));
+      const wokForRec = sceneState.kitchenWoks.find(w => w.status !== 'idle' && w.rec && w.rec.id === rec.id) || null;
+      const onWok = !!wokForRec;
+      const isWokReady = !!(wokForRec && wokForRec.status === 'ready');
+      const isWokServing = !!(wokForRec && wokForRec.status === 'serving');
+      const canStart = !limitHit && canStartRecipeOnWok(ctx, p, rec);
+      const prev = typeof ctx.previewCookOutcome === 'function' ? ctx.previewCookOutcome(p, rec, useAddon) : { netLikes: rec.likes, addedGarbage: rec.garbage || 1 };
+      const missInfo = typeof ctx.getMissingIngredients === 'function' ? ctx.getMissingIngredients(p, rec) : { missing: [], wildCount: 0, tofuUsed: 0 };
+      const isSpecialty = rest && rec.cuisine === rest.cuisine;
+
+      const stillMissing = [...(missInfo.missing || [])];
+      let wildLeft = missInfo.wildCount || 0;
+      const ingDots = (rec.requires || []).map(req => {
+        const tpl = typeof ctx.findIngredientTemplate === 'function' ? ctx.findIngredientTemplate(req) : { emoji: '🍲' };
+        let have = true;
+        const mi = stillMissing.indexOf(req);
+        if (mi !== -1) {
+          stillMissing.splice(mi, 1);
+          if (wildLeft > 0) wildLeft--;
+          else have = false;
+        }
+        const shortName = String(req) === 'Thịt Ba Rọi'
+          ? 'Ba Rọi'
+          : String(req).split('&')[0].trim().split(' ').slice(0, 2).join(' ');
+        const artSrc = ingredientSpriteSrc(req);
+        const icoHtml = artSrc
+          ? `<img class="v25-ing-mini-art" src="${artSrc}" alt="" decoding="sync"/>`
+          : esc(tpl.emoji);
+        return `<span class="v25-ing-dot ${have ? 'is-ok' : 'is-miss'}">${have ? '✓' : '✕'} ${icoHtml} ${esc(shortName)}</span>`;
+      }).join('');
+
+      const parts = [`${prev.baseLikes}⭐`];
+      if (prev.cuisineBonus) parts.push('+1⭐ quán');
+      if (prev.addonBonus && addon) parts.push(`+1⭐ ${addon.name.split(' ')[0]}`);
+      if (prev.reviewBonus) parts.push(`+${prev.reviewBonus}⭐ 5★`);
+      if (prev.cleanCelebrityBonus) parts.push('+1⭐ KOL');
+      if (prev.milestoneBonus) parts.push('+1⭐ Mốc 12');
+      if (prev.eventGourmetBonus) parts.push('+1⭐ Lễ Hội');
+      if (prev.garbagePenalty) parts.push(`−${prev.garbagePenalty}⭐ rác`);
+      if (prev.eventCashBonus) parts.push(`+$${prev.eventCashBonus}`);
+
+      const btnLabel = isWokReady
+        ? '🔔 CHÍN — BƯNG RA!'
+        : isWokServing
+          ? '✨ ĐANG BƯNG RA...'
+          : onWok
+            ? '🔥 ĐANG XÀO...'
+            : limitHit
+              ? '✓ Xong suất hôm nay'
+              : (cooked + activeWoks >= maxCook)
+                ? '🔥 Đủ suất bếp'
+                : canStart
+                  ? `${rec.isGourmet ? '🔥 LÊN CHẢO' : '🍳 LÊN CHẢO'} (+${prev.netLikes}⭐)`
+                  : `Thiếu: ${esc((missInfo.missing || []).slice(0, 2).join(', ') || 'nguyên liệu')}`;
+
+      const btnStateCls = isWokReady
+        ? 'is-serve-ready'
+        : canStart
+          ? 'is-ready'
+          : onWok
+            ? 'is-sizzling'
+            : 'is-locked';
+      const starPenHtml = prev.garbagePenalty ? `<span class="v25-star-pen" title="Bị trừ do Rác Bếp">−${prev.garbagePenalty}🗑️</span>` : '';
+
+      return `
+        <div class="v25-plated-dish v25-prep-card ${rec.isGourmet ? 'is-gourmet' : ''} ${canStart ? 'is-ready' : ''} ${onWok ? 'is-on-wok' : ''} ${isWokReady ? 'is-wok-done' : ''}" data-rec-id="${esc(rec.id)}">
+          <div class="v25-prep-top">
+            <div class="v25-prep-plate-mini" data-zoom-rec="${esc(rec.id)}" title="Bấm xem chi tiết món ăn">
+              <img src="${dishImageSrc(rec)}" alt="${esc(rec.name)}" decoding="sync"/>
+            </div>
+            <div class="v25-prep-meta">
+              <div class="v25-dish-title-row">
+                <span>${esc(rec.name)}</span>
+                <span class="v25-dish-star-pill">${rec.isGourmet ? '👑 ' : ''}+${prev.netLikes}⭐${starPenHtml}</span>
+              </div>
+              <div class="v25-dish-ing-row">${ingDots}</div>
+              <div class="v25-cook-math">${esc(parts.join(' '))} • +${prev.addedGarbage}🗑️${isSpecialty ? ' • ✨ Quán' : ''}</div>
+            </div>
+          </div>
+          ${addon ? `
+            <label class="v25-addon-toggle">
+              <input type="checkbox" data-addon-rec="${esc(rec.id)}" ${useAddon ? 'checked' : ''} ${onWok ? 'disabled' : ''} />
+              <span>${esc(addon.emoji)} Thêm ${esc(addon.name)} (+1⭐)</span>
+            </label>
+          ` : ''}
+          <button type="button" class="v25-cook-btn ${btnStateCls}"
+            ${isWokReady ? `data-serve-wok="${wokForRec.idx}"` : `data-cook-rec="${esc(rec.id)}"`} ${(canStart || isWokReady) ? '' : 'disabled'}>
+            ${btnLabel}
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    // 2. CENTER: 1 OR 2 CAST-IRON WOK STATIONS
+    const woksHtml = sceneState.kitchenWoks.map((w) => {
+      const pct = Math.min(100, Math.round(w.progress * 100));
+      if (w.status === 'idle') {
+        return `
+          <div class="v25-wok-station is-idle" data-wok-idx="${w.idx}">
+            <span class="v25-wok-label">🔥 CHẢO GANG ${sceneState.kitchenWoks.length > 1 ? `#${w.idx + 1}` : ''}</span>
+            <div class="v25-wok-pan">
+              <div class="v25-wok-coal"></div>
+              <span class="v25-wok-empty-ico">🍳</span>
+            </div>
+            <div class="v25-wok-hint">Chạm món để nấu<span class="v25-kb-hint"><br/>hoặc nhấn [Space]</span></div>
+          </div>
+        `;
       }
+      const isReady = w.status === 'ready';
+      const isLoading = w.status === 'loading';
+      const isServing = w.status === 'serving';
+      const shortNm = shortDishTitle(w.rec?.name || '');
+      const lblText = isReady
+        ? '🔔 CHÍN RỒI!'
+        : isServing
+          ? '✨ ĐANG BƯNG RA'
+          : isLoading
+            ? `🏃 ${esc(shortNm)}`
+            : `🔥 ${esc(shortNm)}`;
+      const ctaText = isReady
+        ? '🔔 BƯNG RA QUẦY!'
+        : isServing
+          ? '✨ Đang bưng ra...'
+          : isLoading
+            ? '🏃 Đang lên chảo...'
+            : '🔥 CHẠM<span class="v25-kb-hint"> / SPACE</span>: XÓC CHẢO!';
+      return `
+        <button type="button" class="v25-wok-station ${isReady || isServing ? 'is-ready' : 'is-cooking'}" data-wok-idx="${w.idx}">
+          <span class="v25-wok-label ${isReady || isServing ? 'is-ready' : 'is-hot'}">${lblText}</span>
+          <div class="v25-wok-pan ${isReady || isServing ? 'is-ready' : 'is-sizzle'}">
+            <div class="v25-wok-flames"></div>
+            <img class="v25-wok-dish-img" src="${dishImageSrc(w.rec)}" alt="${esc(w.rec?.name || '')}" decoding="sync"/>
+            <span class="v25-wok-pct">${pct}%</span>
+          </div>
+          <div class="v25-wok-prog-track"><div class="v25-wok-prog-fill" style="width:${pct}%"></div></div>
+          <span class="v25-wok-cta ${isReady || isServing ? 'is-ready' : ''}">${ctaText}</span>
+        </button>
+      `;
+    }).join('');
 
-      // PHASE 1: Hovering 3D Markets & Chợ Bến Thành Island
-      if (phase === 1 && sceneState.marketHitMeshes.length > 0) {
-        clearCardHover();
-        const mHits = ray.intersectObjects(sceneState.marketHitMeshes, false);
-        const mHit = mHits.length > 0 ? mHits[0].object : null;
-        const mKey = mHit && mHit.userData ? mHit.userData.marketKey : null;
+    // 3. RIGHT: GOLDEN SERVING PASS + KITCHEN TRASH COUNTER
+    const readyWok = sceneState.kitchenWoks.find(w => w.status === 'ready');
+    const passBellSvg = `<svg class="v25-pass-bell-svg" viewBox="0 0 48 48" aria-hidden="true"><ellipse cx="24" cy="37" rx="18" ry="5" fill="#78350f"/><path d="M10 34c0-9 6-16 14-16s14 7 14 16H10z" fill="url(#passBellG)" stroke="#fef08a" stroke-width="1.8"/><rect x="21" y="13" width="6" height="5" rx="2" fill="#fde047"/><rect x="17" y="11" width="14" height="3.2" rx="1.6" fill="#fef08a"/><rect x="7" y="34" width="34" height="4" rx="2" fill="#b45309"/><defs><linearGradient id="passBellG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fef08a"/><stop offset="55%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#92400e"/></linearGradient></defs></svg>`;
+    const passVisual = readyWok
+      ? `<div class="v25-pass-plate"><img class="v25-pass-dish-img" src="${dishImageSrc(readyWok.rec)}" alt="${esc(readyWok.rec?.name || '')}" decoding="sync"/></div>`
+      : `<div class="v25-pass-bell">${passBellSvg}</div>`;
+    const passHtml = `
+      <button type="button" class="v25-serve-pass ${readyWok ? 'is-hot' : ''}" id="v25-btn-serve-pass" ${readyWok ? '' : 'disabled'}>
+        <span class="v25-pass-badge">${readyWok ? '🔔 RA MÓN NGAY!' : 'QUẦY RA MÓN'}</span>
+        ${passVisual}
+        <div class="v25-pass-sub">${readyWok ? `Phục vụ ${esc(readyWok.rec?.name || '')}` : `Đã phục vụ ${cooked}/${maxCook} món`}</div>
+        <div class="v25-pass-trash">🗑️ Rác Bếp: <b>${p.garbage || 0}</b> túi</div>
+      </button>
+    `;
 
-        if (!mKey) {
-          if (sceneState.hoveredMarketKey) {
-            sceneState.hoveredMarketKey = null;
-            updateMarketGlowRings();
-            if (requestRender) requestRender(2);
-          }
-          hideTooltip();
-          renderer.domElement.style.cursor = '';
-          return;
+    sceneState.kitchenStageEl.innerHTML = `
+      <div class="v25-kitchen-header">
+        <span style="font-size:16px;line-height:1;">🔥</span>
+        <div>
+          <div class="v25-kh-title">BẾP LỬA SÀI GÒN • ${cooked}/${maxCook} MÓN${maxCook === 2 ? ' (🔥 BẾP ĐÔI)' : ''}</div>
+          <div class="v25-kh-sub">Chạm món đưa lên Chảo → Bấm Chảo / Space để Xóc Chảo nhanh → Bấm Quầy Ra Món 🔔 ghi ⭐! (Đạt 20⭐ thắng ngay)</div>
+        </div>
+      </div>
+      <div class="v25-kitchen-arena">
+        <div class="v25-prep-col">${prepHtml}</div>
+        <div class="v25-woks-col ${sceneState.kitchenWoks.length > 1 ? 'is-double' : ''}">${woksHtml}</div>
+        <div class="v25-pass-col">${passHtml}</div>
+      </div>
+    `;
+
+    // Wire Prep -> Wok, Ready Prep -> Serve, Wok -> Toss / Serve, Pass -> Serve, Addon & Zoom
+    sceneState.kitchenStageEl.querySelectorAll('[data-serve-wok]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-serve-wok'));
+        if (Number.isFinite(idx)) serveWokDish(idx);
+      });
+    });
+    sceneState.kitchenStageEl.querySelectorAll('[data-cook-rec]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-cook-rec');
+        const rec = (p.activeRecipes || []).find(r => r.id === rid);
+        if (!rec) return;
+        const addon = typeof ctx.eligibleAddonFor === 'function' ? ctx.eligibleAddonFor(p, rec) : null;
+        const useAddon = !!addon && !!(ctx.getAddonFlag && ctx.getAddonFlag(rec.id, !!addon));
+        startRecipeOnWok(ctx, gs, rec, useAddon);
+      });
+    });
+    sceneState.kitchenStageEl.querySelectorAll('button.v25-wok-station').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-wok-idx'));
+        const w = sceneState.kitchenWoks[idx];
+        if (!w) return;
+        if (w.status === 'loading' || w.status === 'cooking') tossWok(idx);
+        else if (w.status === 'ready') serveWokDish(idx);
+      });
+    });
+    sceneState.kitchenStageEl.querySelector('#v25-btn-serve-pass')?.addEventListener('click', () => {
+      const rw = sceneState.kitchenWoks.find(w => w.status === 'ready');
+      if (rw) serveWokDish(rw.idx);
+    });
+    sceneState.kitchenStageEl.querySelectorAll('[data-addon-rec]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        if (typeof ctx.setAddonFlag === 'function') {
+          ctx.setAddonFlag(chk.getAttribute('data-addon-rec'), chk.checked);
         }
+        syncBoardOverlays();
+      });
+    });
+    sceneState.kitchenStageEl.querySelectorAll('[data-zoom-rec]').forEach(el => {
+      el.addEventListener('click', () => {
+        if (typeof ctx.onZoomRecipe === 'function') ctx.onZoomRecipe(el.getAttribute('data-zoom-rec'));
+      });
+    });
 
-        if (sceneState.hoveredMarketKey !== mKey) {
-          sceneState.hoveredMarketKey = mKey;
-          updateMarketGlowRings();
-          if (requestRender) requestRender(2);
-        }
+    syncKitchenFloorActor(gs);
+  }
 
-        const meta = getMarketMeta(mKey);
-        const need = normalizeMarketNeed(getRawNeedsSafe(), mKey);
-        const isSel = mKey === getSelectedDestSafe();
-        const priceLabel = mKey === 'island'
-          ? 'Miễn phí · Đổ Rác / Nâng Cấp / Thẻ'
-          : `$${meta.cost}/thẻ`;
-        const sub = `${priceLabel} · ${isSel ? '✓ Đang chọn' : 'Bấm để chọn chợ này'}`;
-        const hint = need.count > 0
-          ? `🎯 ×${need.count} cần${need.recipes.length ? ' (' + need.recipes.slice(0, 2).join(', ') + ')' : ''}`
-          : '';
-        showTooltip(e.clientX, e.clientY, `${meta.emoji} ${meta.name}`, sub, hint);
-        renderer.domElement.style.cursor = 'pointer';
-        return;
-      }
+  // ---- UNIFIED SYNC CONTROLLER (CALLED BY GAME & HPVN.JS) ----
+  function syncBoardOverlays() {
+    const root = ensureStageMounted();
+    const ctx = sceneState.interactiveCtx;
+    if (!root || !ctx || typeof ctx.getGameState !== 'function') return;
+    const gs = ctx.getGameState();
+    if (!gs || !gs.player) return;
 
-      // Clear Phase 1 market hover if not in Phase 1
-      if (sceneState.hoveredMarketKey) {
-        sceneState.hoveredMarketKey = null;
-        updateMarketGlowRings();
-      }
-
-      // PHASE 2: Hovering 3D Island Props (Garbage Bag / Action Deck) OR Counter Cards & Shelf Decks
-      if (phase === 2) {
-        const currentLoc = getCurrentLocationSafe();
-        if (currentLoc === 'island') {
-          const { garbageBagGroup, actionDeckMesh } = getIslandPropsSafe();
-          const activeData = getActiveMarketDataSafe();
-          const isl = (activeData && activeData.island) || {};
-          if (garbageBagGroup && ray.intersectObject(garbageBagGroup, true).length > 0) {
-            clearCardHover();
-            const gCost = typeof isl.garbageCost === 'number' ? isl.garbageCost : 100;
-            const gCnt = Number(isl.garbage) || 0;
-            showTooltip(e.clientX, e.clientY, '🧹 Túi Rác Bếp (Chợ Bến Thành)', `$${gCost}/túi · Hiện có ${gCnt} túi rác`, gCnt > 0 ? 'Bấm trực tiếp vào Túi Rác để dọn 1 túi!' : 'Bếp đang sạch rác!');
-            renderer.domElement.style.cursor = gCnt > 0 ? 'pointer' : 'default';
-            return;
-          }
-          if (actionDeckMesh && ray.intersectObject(actionDeckMesh, true).length > 0) {
-            clearCardHover();
-            const aCost = typeof isl.actionCost === 'number' ? isl.actionCost : 200;
-            showTooltip(e.clientX, e.clientY, '⚡ Chồng Thẻ Hành Động Bí Mật', `$${aCost}/thẻ · Tối đa 1 thẻ dùng/ngày`, 'Bấm trực tiếp để mua 1 Thẻ Hành Động!');
-            renderer.domElement.style.cursor = 'pointer';
-            return;
-          }
-        }
-
-        const cards = Array.isArray(interactive3DCards) ? interactive3DCards : [];
-        const shelves = Array.isArray(interactive3DShelves) ? interactive3DShelves : [];
-        let hitObj = null;
-        let kind = null;
-
-        if (cards.length) {
-          const hits = ray.intersectObjects(cards, false);
-          const vis = hits.find(h => h.object && h.object.visible);
-          if (vis) { hitObj = vis.object; kind = 'card'; }
-        }
-        if (!hitObj && shelves.length) {
-          const hits = ray.intersectObjects(shelves, false);
-          const vis = hits.find(h => h.object && h.object.visible);
-          if (vis) { hitObj = vis.object; kind = 'shelf'; }
-        }
-
-        if (!hitObj) {
-          clearAllHover();
-          return;
-        }
-
-        if (hitObj !== sceneState.hoveredObj) {
-          clearCardHover();
-          sceneState.hoveredObj = hitObj;
-          hitObj.userData._aaaHoverKind = kind;
-
-          if (kind === 'card') {
-            const baseY = hitObj.userData._aaaBaseY !== undefined ? hitObj.userData._aaaBaseY : hitObj.position.y;
-            sceneState.hoveredRestY = baseY;
-            hitObj.position.y = baseY + (prefersReducedMotion() ? 0.04 : 0.16);
-            frameGroup.scale.set(1.0, 1.0, 1.0);
-            frameGroup.rotation.x = hitObj.rotation ? hitObj.rotation.x : 0;
-            frameGroup.position.set(hitObj.position.x, hitObj.position.y, hitObj.position.z);
-          } else {
-            const sy = hitObj.scale ? hitObj.scale.y : 1;
-            const topY = hitObj.position.y + (0.58 * sy) / 2;
-            frameGroup.scale.set(1.06, 1.0, 1.08);
-            frameGroup.rotation.x = 0;
-            frameGroup.position.set(hitObj.position.x, topY, hitObj.position.z);
-          }
-          setEmissive(hitObj, 0x6b4706, 0.42);
-          frameGroup.visible = true;
-          if (requestRender) requestRender(2);
-        }
-
-        const atThisMarket = !currentLoc || hitObj.marketKey === currentLoc;
-        if (kind === 'card' && hitObj.cardData) {
-          const cd = hitObj.cardData;
-          const ownerLabel = cd.claimedBy
-            ? `⚔️ Đã mua: ${cd.claimedBy.name || 'Đối thủ'}${atThisMarket ? ' · Bấm để Giành/Đấu Giá' : ''}`
-            : (atThisMarket ? '✨ Có sẵn · Bấm thẳng vào thẻ để mua!' : '📍 Đang ở quầy chợ khác');
-          const hint = getCardRecipeHintText(cd.name, hitObj.marketKey);
-          showTooltip(e.clientX, e.clientY, `${cd.emoji || '📦'} ${cd.name}`, `$${cd.cost} · ${ownerLabel}`, hint);
-        } else if (kind === 'shelf') {
-          const meta = getMarketMeta(hitObj.marketKey);
-          const cntText = meta.shelfCount > 0 ? `${meta.shelfCount} thẻ còn lại` : 'Bốc úp ngẫu nhiên';
-          const status = atThisMarket ? 'Bấm để bốc úp Kệ Úp!' : '📍 Đang ở quầy chợ khác';
-          showTooltip(e.clientX, e.clientY, `📦 KỆ ÚP — ${meta.short}`, `$${meta.cost} · ${cntText} · ${status}`, '');
-        }
-        renderer.domElement.style.cursor = atThisMarket ? 'pointer' : 'default';
-        return;
-      }
-
-      clearAllHover();
+    const phase = gs.phase || 1;
+    const shopKey = gs.player.deliveryMarket || gs.player.currentLocation || 'fruit';
+    if (phase !== sceneState.lastPhase) {
+      sceneState.phase2GlanceMap = false;
+      clearAllRivalTelegraphs();
+      if (phase !== 1) cancelPhase1GoCountdown();
+      sceneState.lastPhase = phase;
     }
+    sceneState.lastShopKey = shopKey;
 
-    function onPointerDown(e) {
-      sceneState.pointerDownX = e.clientX;
-      sceneState.pointerDownY = e.clientY;
-      sceneState.pointerDownOnCanvas = (e.target === renderer.domElement);
-    }
-
-    function onPointerUp(e) {
-      if (!sceneState.pointerDownOnCanvas) return;
-      sceneState.pointerDownOnCanvas = false;
-      if (e.target && e.target.closest && e.target.closest('.hud-interactive')) return;
-      if (e.target !== renderer.domElement) return;
-      if (Math.hypot(e.clientX - sceneState.pointerDownX, e.clientY - sceneState.pointerDownY) >= 6) return;
-      if (isModalOpenSafe()) return;
-
-      const rect = renderer.domElement.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      ptr.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      ptr.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      ray.setFromCamera(ptr, camera);
-
-      const phase = getPhaseSafe();
-
-      // Clicking visible 3D Brass Service Bell (any phase when visible in Peek 3D or Mobile)
-      if (sceneState.serviceBellGroup && sceneState.serviceBellGroup.visible) {
-        if (ray.intersectObject(sceneState.serviceBellGroup, true).length > 0) {
-          ringServiceBell();
-          if (sceneState.interactiveCtx && typeof sceneState.interactiveCtx.onRingBell === 'function') {
-            try { sceneState.interactiveCtx.onRingBell(); } catch (err) {
-              if (typeof console !== 'undefined' && console.warn) console.warn('VdbAAA onRingBell:', err);
+    // Trigger 3-2-1-GO! visual intro once per Day in Online mode (hpvn.js) without touching hpvn.js!
+    if (phase === 1 && typeof ctx.isOnlineActive === 'function' && ctx.isOnlineActive()) {
+      const lobbyOpen = isDomOverlayVisible(document.getElementById('hpvn-lobby'));
+      const dayNum = gs.day || 1;
+      if (lobbyOpen) {
+        sceneState.onlineLastGoDay = 0;
+        if (sceneState.goCountdownActive) cancelPhase1GoCountdown();
+      } else if (!document.body.classList.contains('rr-start-open') && sceneState.onlineLastGoDay !== dayNum) {
+        sceneState.onlineLastGoDay = dayNum;
+        playPhase1GoCountdown(dayNum, () => {
+          const myDest = gs.player?.selectedDestination;
+          if (myDest && SHOP_MAP_META[myDest]) walkActorToShop(gs.player.id, myDest, { speed: 34 });
+          (gs.rivals || []).forEach((rv, i) => {
+            if (!rv) return;
+            const ringPt = ROUNDABOUT_RING[(i * 2 + dayNum) % ROUNDABOUT_RING.length];
+            const act = sceneState.actors.get(String(rv.id));
+            if (act && ringPt) {
+              act.speed = 28;
+              act.waypoints = computeStreetPath(act.x, act.y, ringPt[0], ringPt[1]);
+              act.moving = act.waypoints.length > 0;
+              setActorSpeech(act, '🛵 Đang chọn chợ...');
             }
-          }
-          return;
-        }
+          });
+          ensureActorLoopRunning();
+        });
       }
-
-      // Phase 2 at Island: direct 3D mesh clicks on garbageBagGroup ('dispose_1') & actionDeckMesh ('action')
-      if (phase === 2 && getCurrentLocationSafe() === 'island') {
-        const { garbageBagGroup, actionDeckMesh } = getIslandPropsSafe();
-        if (garbageBagGroup && ray.intersectObject(garbageBagGroup, true).length > 0) {
-          invokeIslandAction('dispose_1');
-          return;
-        }
-        if (actionDeckMesh && ray.intersectObject(actionDeckMesh, true).length > 0) {
-          invokeIslandAction('action');
-          return;
-        }
-        return;
-      }
-
-      if (phase !== 1) return;
-      if (!sceneState.interactiveCtx || typeof sceneState.interactiveCtx.onSelectMarket !== 'function') return;
-      if (!sceneState.marketHitMeshes.length) return;
-
-      const hits = ray.intersectObjects(sceneState.marketHitMeshes, false);
-      if (!hits.length) return;
-      const key = hits[0].object && hits[0].object.userData && hits[0].object.userData.marketKey;
-      if (!key) return;
-      invokeSelectMarket(key);
+    } else if (typeof ctx.isOnlineActive === 'function' && !ctx.isOnlineActive()) {
+      sceneState.onlineLastGoDay = 0;
     }
 
-    renderer.domElement.addEventListener('pointermove', onPointerMove, { passive: true });
-    renderer.domElement.addEventListener('pointerleave', clearAllHover, { passive: true });
-    renderer.domElement.addEventListener('pointerdown', onPointerDown, { passive: true });
-    window.addEventListener('pointerup', onPointerUp, { passive: true });
-    window.addEventListener('resize', () => {
-      syncServiceBellVisibility();
-      scheduleBadgeProjection();
-    }, { passive: true });
-  }
+    const activeScene = phase === 3
+      ? 'kitchen'
+      : (phase === 2 && !sceneState.phase2GlanceMap)
+        ? 'stall'
+        : 'town';
 
-  function tweenPeekCamera(endPos, endTarget, durationMs) {
-    const ctx = sceneState.ctx;
-    if (!ctx || !ctx.camera || !ctx.controls) return;
-    const { camera, controls, requestRender } = ctx;
-    const myId = ++sceneState.peekTweenId;
+    root.dataset.scene = activeScene;
+    root.dataset.phase = String(phase);
 
-    if (prefersReducedMotion() || durationMs <= 0) {
-      camera.position.copy(endPos);
-      controls.target.copy(endTarget);
-      controls.update();
-      projectMarketBadges();
-      if (requestRender) requestRender(4);
-      return;
-    }
-
-    const startPos = camera.position.clone();
-    const startTarget = controls.target.clone();
-    const t0 = performance.now();
-
-    function step(now) {
-      if (myId !== sceneState.peekTweenId) return;
-      const t = clamp((now - t0) / durationMs, 0, 1);
-      const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
-      camera.position.lerpVectors(startPos, endPos, ease);
-      controls.target.lerpVectors(startTarget, endTarget, ease);
-      controls.update();
-      projectMarketBadges();
-      if (requestRender) requestRender(2);
-      if (t < 1) {
-        requestAnimationFrame(step);
-      } else {
-        camera.position.copy(endPos);
-        controls.target.copy(endTarget);
-        controls.update();
-        projectMarketBadges();
-        if (requestRender) requestRender(3);
-      }
-    }
-    requestAnimationFrame(step);
-  }
-
-  function focusStage(mode, targetPosOrKey, opts) {
-    const ctx = sceneState.ctx;
-    if (!ctx || !ctx.THREE || !ctx.camera || !ctx.controls) return;
-    const { THREE, controls } = ctx;
-    const boardCenterZ = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-    const stage = measureOpenStage();
-    const o = opts || {};
-    const dur = o.instant ? 0 : (typeof o.durationMs === 'number' ? o.durationMs : 680);
-
-    // Resolve mode & target position cleanly
-    let resolvedMode = String(mode || 'overview').toLowerCase();
-    let mx = 0;
-    let mz = boardCenterZ;
-
-    if (resolvedMode === 'market') {
-      if (typeof targetPosOrKey === 'string') {
-        if (targetPosOrKey === 'island') {
-          resolvedMode = 'island';
-        } else {
-          const z = sceneState.marketZones[targetPosOrKey];
-          const icMarkets = (sceneState.interactiveCtx && sceneState.interactiveCtx.markets) || ctx.markets;
-          if (z) {
-            mx = z.meta.cx;
-            mz = z.meta.cz;
-          } else if (icMarkets && icMarkets[targetPosOrKey] && icMarkets[targetPosOrKey].pos) {
-            mx = icMarkets[targetPosOrKey].pos.x;
-            mz = icMarkets[targetPosOrKey].pos.z;
-          }
-        }
-      } else if (targetPosOrKey && typeof targetPosOrKey === 'object') {
-        const p = targetPosOrKey.pos || targetPosOrKey;
-        if (typeof p.x === 'number') mx = p.x;
-        if (typeof p.z === 'number') mz = p.z;
-      }
-    }
-
-    // Dynamic camera framing:
-    // - Desktop Open-Wood Tabletop (>=768px, deckHeight < 210px)
-    // - Unified Mobile Open-Wood Tabletop (<768px): computes BOTH horizontal aspect & vertical [topPx..bottomPx] open stage!
-    const upperShift = clamp(stage.ndcY, 0, 0.55);
-    const openFrac = clamp(stage.openH / Math.max(1, stage.vh), 0.35, 0.92);
-    const aspect = clamp(stage.vw / Math.max(1, stage.vh), 0.42, 2.5);
-    // Allow portrait Mobile enough zoom-out headroom so the full 28-unit Indochine board fits edge-to-edge!
-    if (stage.isMobile && controls && typeof controls.maxDistance === 'number' && controls.maxDistance < 96) {
-      controls.maxDistance = 96;
-    }
-    const maxDist = (controls && typeof controls.maxDistance === 'number') ? (controls.maxDistance - 2.5) : 62;
-
-    let endTarget;
-    let endPos;
-
-    if (stage.isMobile) {
-      // Portrait / Compact Mobile Open-Wood Tabletop framing (tan(19 deg) ~ 0.3443)
-      const hHalfTan = 0.3443 * aspect;
-      if (resolvedMode === 'island') {
-        const dist = clamp(Math.max(22.5 / openFrac, 7.6 / hHalfTan), 25.0, Math.min(54.0, maxDist));
-        const zBias = clamp(0.40 * dist * stage.ndcY + 0.4, -1.0, 12.0);
-        const tz = clamp(boardCenterZ - 0.3 + zBias, -15, 22);
-        endTarget = new THREE.Vector3(0, 0.8, tz);
-        endPos = new THREE.Vector3(2.0, dist * 0.78, tz + dist * 0.62);
-      } else if (resolvedMode === 'market') {
-        const isVert = Math.abs(mx) > 10;
-        const needHalfW = isVert ? 5.2 : 6.4;
-        const dist = clamp(Math.max((isVert ? 25.0 : 21.5) / openFrac, needHalfW / hHalfTan), 24.0, Math.min(52.0, maxDist));
-        const zBias = clamp(0.40 * dist * stage.ndcY + 0.45, -0.5, 11.5);
-        const tx = clamp(mx + (isVert ? (mx < 0 ? 1.0 : -1.0) : 0), -22, 22);
-        const tz = clamp(mz + zBias, -15, 22);
-        endTarget = new THREE.Vector3(tx, 0.35, tz);
-        endPos = new THREE.Vector3(clamp(tx * 0.94, -24, 24), dist * 0.80, tz + dist * 0.59);
-      } else if (resolvedMode === 'board') {
-        const dist = clamp(Math.max(27.0 / openFrac, 14.6 / hHalfTan), 44.0, Math.min(90.0, maxDist));
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.4, -1.0, 15.0);
-        const tz = clamp(boardCenterZ + zBias, -15, 24);
-        endTarget = new THREE.Vector3(0, 0, tz);
-        endPos = new THREE.Vector3(0, dist * 0.87, tz + dist * 0.49);
-      } else {
-        // 'overview' on Mobile: frames all 6 stalls + Chợ Bến Thành + brass board frame cleanly inside narrow portrait screen
-        const dist = clamp(Math.max(29.0 / openFrac, 15.1 / hHalfTan), 46.0, Math.min(92.0, maxDist));
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.5, -1.0, 15.5);
-        const tz = clamp(boardCenterZ + zBias, -15, 24);
-        endTarget = new THREE.Vector3(0, 0, tz);
-        endPos = new THREE.Vector3(0, dist * 0.87, tz + dist * 0.49);
-      }
-    } else if (stage.isSlimDesktop) {
-      // Factor in Left/Right Rival Flanks (#tt-rivals-left / #tt-rivals-right) when active!
-      const hasRivalFlanks = stage.leftPx > 40 || stage.rightPx < stage.vw - 40;
-      const openWFrac = clamp(stage.openW / Math.max(1, stage.vw), 0.45, 1.0);
-      const effAspect = aspect * openWFrac;
-      const ndcX = (stage.centerX / Math.max(1, stage.vw)) * 2 - 1;
-
-      // Pitch angle ~59 deg (sin ~0.857, cos ~0.515) gives crisp isometric tabletop depth
-      if (resolvedMode === 'island') {
-        const dScale = clamp(0.68 / openFrac, 0.95, 1.38);
-        const dist = clamp(21.4 * dScale, 19.5, 30.0);
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.3, -1.0, 9.0);
-        const xBias = hasRivalFlanks ? clamp(-0.344 * dist * aspect * ndcX, -4.5, 4.5) : 0;
-        const tz = clamp(boardCenterZ - 0.1 + zBias, -15, 22);
-        endTarget = new THREE.Vector3(xBias, 0.75, tz);
-        endPos = new THREE.Vector3(xBias + 2.6, dist * 0.76, tz + dist * 0.64);
-      } else if (resolvedMode === 'market') {
-        const isVert = Math.abs(mx) > 10;
-        const dScale = clamp(Math.max(0.70 / openFrac, hasRivalFlanks ? (0.76 / openWFrac) : 0.95), 0.95, 1.45);
-        const baseD = isVert ? 22.0 : 19.0;
-        const dist = clamp(baseD * dScale, 17.5, 32.0);
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.45, -0.5, 9.0);
-        const xBias = hasRivalFlanks ? clamp(-0.344 * dist * aspect * ndcX, -4.0, 4.0) : 0;
-        const tx = clamp(mx + (isVert ? (mx < 0 ? 1.3 : -1.3) : 0) + xBias, -22, 22);
-        const tz = clamp(mz + zBias, -15, 22);
-        endTarget = new THREE.Vector3(tx, 0.35, tz);
-        endPos = new THREE.Vector3(clamp(tx * 0.94, -24, 24), dist * 0.80, tz + dist * 0.59);
-      } else if (resolvedMode === 'board') {
-        const hNeed = hasRivalFlanks ? (44.5 / effAspect) : (38.0 / aspect);
-        const dist = clamp(Math.max(27.5 / openFrac, hNeed), 36.0, maxDist);
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.4, -1.0, 12.0);
-        const xBias = hasRivalFlanks ? clamp(-0.344 * dist * aspect * ndcX, -6.0, 6.0) : 0;
-        const tz = clamp(boardCenterZ + zBias, -15, 22);
-        endTarget = new THREE.Vector3(xBias, 0, tz);
-        endPos = new THREE.Vector3(xBias, dist * 0.86, tz + dist * 0.51);
-      } else {
-        // Open-Wood Tabletop 'overview': fits all 6 stalls + Chợ Bến Thành (+ Recipe Decks & Hourglass)
-        // cleanly inside [leftPx .. rightPx] x [topPx .. bottomPx] between Rival Flanks!
-        const hNeed = hasRivalFlanks ? (54.5 / effAspect) : (42.5 / aspect);
-        const dist = clamp(Math.max(31.8 / openFrac, hNeed), 42.0, maxDist);
-        const zBias = clamp(0.41 * dist * stage.ndcY + 0.5, -0.5, 13.5);
-        const xBias = hasRivalFlanks ? clamp(-0.344 * dist * aspect * ndcX, -6.5, 6.5) : 0;
-        const tz = clamp(boardCenterZ + zBias, -15, 22);
-        endTarget = new THREE.Vector3(xBias, 0, tz);
-        endPos = new THREE.Vector3(xBias, dist * 0.86, tz + dist * 0.51);
-      }
-    } else if (resolvedMode === 'island') {
-      const zBias = stage.isMobile ? (2.4 + upperShift * 5.2) : (1.0 + upperShift * 4.2);
-      const tz = clamp(boardCenterZ - 1.0 + zBias, -15, 22);
-      const camY = stage.isMobile ? 22.0 : 18.5;
-      const camDZ = stage.isMobile ? 16.0 : 14.0;
-      endTarget = new THREE.Vector3(0, 0.9, tz);
-      endPos = new THREE.Vector3(stage.isMobile ? 2.2 : 3.2, camY, tz + camDZ);
-    } else if (resolvedMode === 'market') {
-      const zBias = stage.isMobile ? (2.4 + upperShift * 5.5) : (0.9 + upperShift * 4.4);
-      const tx = clamp(mx, -22, 22);
-      const tz = clamp(mz + zBias, -15, 22);
-      const camY = stage.isMobile ? 24.0 : 20.5;
-      const camDZ = stage.isMobile ? 15.5 : 13.8;
-      endTarget = new THREE.Vector3(tx, 0.35, tz);
-      endPos = new THREE.Vector3(clamp(tx * 0.92, -24, 24), camY, tz + camDZ);
-    } else if (resolvedMode === 'board') {
-      const zBias = stage.isMobile ? (2.6 + upperShift * 7.5) : (1.2 + upperShift * 7.5);
-      const tz = clamp(boardCenterZ + zBias, -15, 22);
-      const camY = stage.isMobile ? 43.0 : 37.0;
-      const camDZ = stage.isMobile ? 24.0 : 20.5;
-      endTarget = new THREE.Vector3(0, 0, tz);
-      endPos = new THREE.Vector3(0, camY, tz + camDZ);
+    if (activeScene === 'town') {
+      renderTownScene(ctx, gs);
+    } else if (activeScene === 'stall') {
+      renderStallScene(ctx, gs);
     } else {
-      // 'overview': full 3D tabletop cleanly framed inside [topPx .. bottomPx] above Bottom Dock / Sheet
-      const zBias = stage.isMobile ? (2.2 + upperShift * 8.2) : (1.5 + upperShift * 8.2);
-      const tz = clamp(boardCenterZ + zBias, -15, 22);
-      const camY = stage.isMobile ? 48.0 : 47.0;
-      const camDZ = stage.isMobile ? 27.0 : 26.5;
-      endTarget = new THREE.Vector3(0, 0, tz);
-      endPos = new THREE.Vector3(0, camY, tz + camDZ);
+      renderKitchenScene(ctx, gs);
     }
-
-    // Clamp distance inside OrbitControls [minDistance, maxDistance]
-    const offset = endPos.clone().sub(endTarget);
-    const dist = offset.length();
-    if (dist > maxDist && dist > 0) {
-      offset.multiplyScalar(maxDist / dist);
-      endPos.copy(endTarget).add(offset);
-    }
-
-    tweenPeekCamera(endPos, endTarget, dur);
+    ensureActorLoopRunning();
   }
 
-  function setInteractiveContext(opts) {
-    if (!opts || typeof opts !== 'object') return;
-    sceneState.interactiveCtx = Object.assign({}, sceneState.interactiveCtx || {}, opts);
-    if (opts.playerDial) {
-      sceneState.playerDial = opts.playerDial;
-      hidePlayerDialCompletely(sceneState.playerDial);
-    }
-    if (sceneState.ctx && sceneState.rootGroup) {
-      const bh = typeof sceneState.ctx.boardHeight === 'number' ? sceneState.ctx.boardHeight : 0.35;
-      const bcz = typeof sceneState.ctx.boardCenterZ === 'number' ? sceneState.ctx.boardCenterZ : -3.5;
-      buildMarketInteractiveZones(sceneState.ctx.THREE, sceneState.rootGroup, bh, bcz);
-    }
-    syncBoardOverlays();
-  }
-
-  function setPeekMode(enabled) {
-    const next = !!enabled;
-    sceneState.peekMode = next;
-    if (HAS_DOM) {
-      document.documentElement.dataset.peekMode = next ? 'true' : 'false';
-    }
-    syncServiceBellVisibility();
-
-    const ctx = sceneState.ctx;
-    if (!ctx || !ctx.controls || !ctx.camera || !ctx.THREE) return next;
-
-    const { THREE, camera, controls, requestRender } = ctx;
-    const boardCenterZ = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-
-    if (next) {
-      if (!sceneState.savedControlsState) {
-        sceneState.savedCameraPos = camera.position.clone();
-        sceneState.savedControlsTarget = controls.target.clone();
-        sceneState.savedControlsState = {
-          enableRotate: controls.enableRotate,
-          minPolarAngle: controls.minPolarAngle,
-          maxPolarAngle: controls.maxPolarAngle,
-          mouseButtons: controls.mouseButtons ? Object.assign({}, controls.mouseButtons) : null,
-          touches: controls.touches ? Object.assign({}, controls.touches) : null,
-        };
-      }
-      controls.enableRotate = true;
-      controls.minPolarAngle = 0.25;
-      controls.maxPolarAngle = 1.22;
-      controls.rotateSpeed = 0.78;
-      if (THREE.MOUSE) {
-        controls.mouseButtons = {
-          LEFT: THREE.MOUSE.ROTATE,
-          MIDDLE: THREE.MOUSE.DOLLY,
-          RIGHT: THREE.MOUSE.PAN,
-        };
-      }
-      if (THREE.TOUCH) {
-        controls.touches = {
-          ONE: THREE.TOUCH.ROTATE,
-          TWO: THREE.TOUCH.DOLLY_PAN,
-        };
-      }
-      controls.update();
-      // Smooth 3/4 isometric inspection angle showcasing entire board, Chợ Bến Thành, stalls & chef standees
-      tweenPeekCamera(
-        new THREE.Vector3(12.5, 23.5, boardCenterZ + 25.5),
-        new THREE.Vector3(0, 0.7, boardCenterZ + 1.0),
-        680
-      );
-    } else {
-      const saved = sceneState.savedControlsState;
-      controls.enableRotate = saved ? saved.enableRotate : false;
-      controls.minPolarAngle = saved && typeof saved.minPolarAngle === 'number' ? saved.minPolarAngle : 0;
-      controls.maxPolarAngle = saved && typeof saved.maxPolarAngle === 'number' ? saved.maxPolarAngle : Math.PI;
-      if (saved && saved.mouseButtons) {
-        controls.mouseButtons = Object.assign({}, saved.mouseButtons);
-      } else if (THREE.MOUSE) {
-        controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
-      }
-      if (saved && saved.touches) {
-        controls.touches = Object.assign({}, saved.touches);
-      } else if (THREE.TOUCH) {
-        controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN };
-      }
-      const restorePos = sceneState.savedCameraPos || new THREE.Vector3(0, 42, 28);
-      const restoreTarget = sceneState.savedControlsTarget || new THREE.Vector3(0, 0, 3.0);
-      sceneState.savedControlsState = null;
-      sceneState.savedCameraPos = null;
-      sceneState.savedControlsTarget = null;
-      controls.update();
-      tweenPeekCamera(restorePos, restoreTarget, 620);
-    }
-
-    if (requestRender) requestRender(4);
-    return next;
-  }
-
-  function togglePeekMode() {
-    return setPeekMode(!sceneState.peekMode);
-  }
-
-  function isPeekMode() {
-    return sceneState.peekMode;
-  }
-
+  // ---- BACKWARD-COMPATIBLE VdbAAA STUBS FOR index.html & hpvn.js ----
   function enhanceScene(ctx) {
-    if (!ctx || !ctx.THREE || !ctx.scene) return null;
-    sceneState.ctx = ctx;
-
-    const { THREE, scene, controls, renderer, requestRender } = ctx;
-    const boardHeight = typeof ctx.boardHeight === 'number' ? ctx.boardHeight : 0.35;
-    const boardCenterZ = typeof ctx.boardCenterZ === 'number' ? ctx.boardCenterZ : -3.5;
-
-    // Enforce mobile-safe 1.5x max DPR
-    if (renderer && typeof renderer.setPixelRatio === 'function' && HAS_DOM) {
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    }
-
-    // Resolve extended 3D scene references (direct ctx refs with clean scene-graph fallback)
-    const refs = resolveSceneRefs(ctx);
-
-    // 1. Indochine Collector's Edition Lighting, PMREM Studio Env & sRGB Tone-Mapping Pipeline
-    setupIndochineLightingAndEnv(ctx, refs);
-
-    // 2. Dark Indochine Walnut & Rosewood Marquetry Tabletop
-    upgradeTabletop(ctx, refs);
-
-    // Build 3D Vietnamese Tabletop Architecture once
-    if (!sceneState.enhanced) {
-      sceneState.enhanced = true;
-
-      const root = new THREE.Group();
-      root.name = 'VdbAAASceneRoot';
-      root.userData.isDecorative = true;
-
-      // 3. Collector's Edition Board Face + Physical 3D Beveled Rosewood & Brushed-Brass Perimeter Frame
-      upgradeCollectorBoard(ctx, refs, root, boardHeight, boardCenterZ);
-
-      // 4. Heirloom 3D Props (Brass/Crystal Hourglass, Hardcover Gilt Decks, Kitchen Service Hamper)
-      upgradeHeirloomProps(ctx, refs);
-
-      const clockTower = buildBenThanhClockTower(THREE, boardHeight, boardCenterZ);
-      const marketStalls = buildMarketStalls(THREE, boardHeight, boardCenterZ);
-      const steamPoints = buildSteamParticles(THREE, boardHeight, boardCenterZ);
-      const serviceBell = buildServiceBell3D(THREE);
-      const rivalProps = new THREE.Group();
-      rivalProps.name = 'VdbRivalTableProps';
-      rivalProps.visible = false;
-      rivalProps.userData.isDecorative = true;
-      sceneState.rivalTablePropsGroup = rivalProps;
-
-      root.add(clockTower, marketStalls, steamPoints, serviceBell, rivalProps);
-      buildMarketInteractiveZones(THREE, root, boardHeight, boardCenterZ);
-      scene.add(root);
-      sceneState.rootGroup = root;
-
-      if (sceneState.lastRivalsList && sceneState.lastRivalsList.length) {
-        syncRivalTableProps(sceneState.lastRivalsList);
-      }
-
-      // Cancel camera tween if user begins dragging manually & keep 3D badges synced on camera move
-      if (controls && typeof controls.addEventListener === 'function') {
-        controls.addEventListener('start', () => { sceneState.peekTweenId++; });
-        controls.addEventListener('change', scheduleBadgeProjection);
-      }
-
-      setupCardHoverHighlight(ctx);
-      startAmbient3DLoop();
-    } else {
-      // If enhanceScene is re-invoked with newly provided refs, ensure upgrades apply cleanly
-      upgradeCollectorBoard(ctx, refs, sceneState.rootGroup, boardHeight, boardCenterZ);
-      upgradeHeirloomProps(ctx, refs);
-    }
-
-    // Ensure every color CanvasTexture in the scene uses true sRGB encoding
-    ensureSceneColorTexturesSRGB(ctx, true);
-
-    if (ctx.playerDial) {
-      sceneState.playerDial = ctx.playerDial;
-      hidePlayerDialCompletely(sceneState.playerDial);
-    }
-    syncServiceBellVisibility();
-
-    if (ctx.markets && !sceneState.interactiveCtx) {
-      sceneState.interactiveCtx = { markets: ctx.markets };
-    } else if (ctx.markets && sceneState.interactiveCtx && !sceneState.interactiveCtx.markets) {
-      sceneState.interactiveCtx.markets = ctx.markets;
-    }
-
-    // Upgrade any initial Chef Standees supplied in ctx.standees
-    if (ctx.standees) {
-      if (Array.isArray(ctx.standees)) {
-        ctx.standees.forEach(entry => {
-          if (entry && entry.standee) {
-            upgradeChefStandee(entry.standee, entry.chefId || entry.id, entry.name, entry.emoji, entry.colorHex);
-          }
-        });
-      } else if (typeof ctx.standees === 'object') {
-        const ids = typeof ctx.getChefIds === 'function'
-          ? ctx.getChefIds()
-          : Object.keys(ctx.standees);
-        (Array.isArray(ids) ? ids : Object.keys(ctx.standees)).forEach(id => {
-          const st = ctx.standees[id];
-          if (st) {
-            const meta = CHEF_FALLBACK_META[id] || {};
-            upgradeChefStandee(st, id, meta.name || id, meta.avatar || '👨‍🍳', meta.colorHex || '#f59e0b');
-          }
-        });
-      }
-    }
-
-    syncBoardOverlays();
-    if (requestRender) requestRender(4);
-
+    sceneState.ctx = ctx || {};
+    sceneState.enhanced = true;
+    ensureStageMounted();
     return {
-      rootGroup: sceneState.rootGroup,
       upgradeChefStandee,
       setInteractiveContext,
+      updateMarketsRef,
       syncBoardOverlays,
       syncRivalTableProps,
       setActiveMarketTilt,
@@ -6428,15 +4287,58 @@
     };
   }
 
+  function setInteractiveContext(ctx) {
+    sceneState.interactiveCtx = ctx || null;
+    ensureStageMounted();
+    syncBoardOverlays();
+  }
+
+  function updateMarketsRef() { syncBoardOverlays(); }
+  function upgradeChefStandee() { syncBoardOverlays(); }
+  function syncRivalTableProps() {}
+  function setActiveMarketTilt() {}
+
+  function focusStage(mode) {
+    if (mode === 'overview') {
+      sceneState.phase2GlanceMap = false;
+    }
+    syncBoardOverlays();
+  }
+
+  function ringServiceBell() {
+    const btn = document.getElementById('btn-tabletop-bell');
+    if (btn) vfxAPI.bellRipple(btn);
+    audioAPI.play('bell');
+  }
+
+  function setPeekMode(enabled) {
+    sceneState.peekMode = !!enabled;
+    if (HAS_DOM) {
+      document.body.classList.toggle('rr-peek-3d', sceneState.peekMode);
+      if (sceneState.peekMode && sceneState.stageRoot) {
+        sceneState.phase2GlanceMap = true;
+        syncBoardOverlays();
+      } else if (!sceneState.peekMode) {
+        sceneState.phase2GlanceMap = false;
+        syncBoardOverlays();
+      }
+    }
+    return sceneState.peekMode;
+  }
+
+  function togglePeekMode() { return setPeekMode(!sceneState.peekMode); }
+  function isPeekMode() { return !!sceneState.peekMode; }
+
   // ==========================================
   // 4. PUBLIC API EXPORT
   // ==========================================
   global.VdbAAA = {
     __loaded: true,
-    version: '2.0.0',
+    version: '3.2.0-overcooked',
     enhanceScene,
     upgradeChefStandee,
     setInteractiveContext,
+    updateMarketsRef,
     syncBoardOverlays,
     syncRivalTableProps,
     setActiveMarketTilt,
@@ -6445,12 +4347,27 @@
     setPeekMode,
     togglePeekMode,
     isPeekMode,
+    panTownToShop,
+    walkActorToShop,
+    walkChefsToMarkets,
+    playPhase1GoCountdown,
+    cancelPhase1GoCountdown,
+    isGoCountdownActive,
+    launchPhase1GoRush,
+    updateStallTimerBar,
+    ingredientSpriteSrc,
+    telegraphRivalIntent,
+    cancelRivalTelegraph,
+    clearAllRivalTelegraphs,
+    kickRivalFromStall,
+    hasActiveWoks,
+    flushReadyWoks,
+    clearWokForRecipe,
+    resetKitchenState,
+    tossWok,
+    serveWokDish,
     setReducedMotion(flag) {
       reducedMotionOverride = typeof flag === 'boolean' ? flag : null;
-      if (sceneState.steamPoints) {
-        sceneState.steamPoints.visible = !prefersReducedMotion();
-        if (sceneState.ctx && sceneState.ctx.requestRender) sceneState.ctx.requestRender(2);
-      }
     },
     vfx: vfxAPI,
     audio: audioAPI,

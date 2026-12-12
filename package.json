@@ -4,7 +4,10 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build-hpvn.mjs",
+    "preview": "node scripts/serve-dist.mjs",
     "test:hpvn": "node scripts/test-hpvn-core.mjs",
-    "test:engine": "node --test \"server/*.test.js\""
+    "test:parity": "node scripts/test-parity.mjs",
+    "test:engine": "node --test \"server/*.test.js\"",
+    "test": "npm run test:hpvn && npm run test:parity && npm run test:engine"
   }
 }

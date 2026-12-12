@@ -11,9 +11,11 @@
   function readIdentity() {
     try {
       const params = new URLSearchParams(location.hash.slice(1));
+      const ticket = params.get('hpvn-ticket');
       const data = JSON.parse(params.get('hpvn-handoff') || 'null');
       if (window.parent === window || new URL(document.referrer).origin !== location.origin || !data || typeof data.uid !== 'string') return null;
-      if (data.nonce !== params.get('hpvn-ticket') || !(Math.abs(Date.now() - data.issuedAt) < 10 * 60 * 1000)) return null;
+      if (typeof data.nonce !== 'string' || data.nonce.length < 16 || data.nonce !== ticket || !(Math.abs(Date.now() - data.issuedAt) < 10 * 60 * 1000)) return null;
+      try { history.replaceState(null, '', location.pathname + location.search); } catch {}
       return data;
     } catch { return null; }
   }
@@ -28,7 +30,10 @@
     const d = event.data;
     if (event.source !== window.parent || event.origin !== location.origin || d?.channel !== 'hpvn-game' || d.nonce !== identity.nonce) return;
     if (d.type === 'vdb-state' && d.view) {
-      if (T && d.view.code === T.code && (!T.view || d.view.version >= T.view.version)) enter(d.view);
+      if (T && d.view.code === T.code) {
+        if (!T.view || d.view.version > T.view.version) enter(d.view);
+        else if (d.view.version === T.view.version) { T.view = d.view; lastSyncClientMs = Date.now(); }
+      }
       return;
     }
     const wait = pending.get(d.id);
@@ -123,6 +128,9 @@
       padding: max(10px, env(safe-area-inset-top, 10px)) max(10px, env(safe-area-inset-right, 10px)) max(10px, env(safe-area-inset-bottom, 10px)) max(10px, env(safe-area-inset-left, 10px));
       box-sizing: border-box;
     }
+    @media (max-width: 768px), (pointer: coarse) {
+      #hpvn-log-modal { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(8, 5, 3, 0.94); }
+    }
     #hpvn-log-modal .hpvn-modal-card {
       width: min(520px, 100%); max-height: min(88dvh, calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 20px));
       background: linear-gradient(170deg, rgba(22, 14, 10, 0.97), rgba(12, 8, 6, 0.99)); border: 1.5px solid rgba(212, 164, 76, 0.65); border-radius: 18px;
@@ -150,15 +158,16 @@
   const soloBar = el('div', { id: 'hpvn-solo', className: 'hpvn-panel hud-interactive' },
     el('button', { textContent: '🏠 Về sảnh bàn online', onclick: () => showLobby() }));
   const logBox = el('div', { id: 'hpvn-log' });
-  const logModal = el('div', { id: 'hpvn-log-modal', className: 'hud-interactive' },
+  const logModal = el('div', { id: 'hpvn-log-modal', className: 'hud-interactive', role: 'dialog', ariaModal: 'true', ariaLabel: 'Nhật Ký Chợ Trực Tiếp' },
     el('div', { className: 'hpvn-modal-card' },
       el('div', { className: 'hpvn-modal-header' },
         el('div', { className: 'hpvn-modal-title' }, el('span', { textContent: '📜' }), el('h3', { textContent: 'Nhật Ký Chợ Trực Tiếp' })),
-        el('button', { className: 'hpvn-modal-close', textContent: '✕', onclick: closeLog })),
+        el('button', { className: 'hpvn-modal-close', textContent: '✕', ariaLabel: 'Đóng Nhật Ký', onclick: closeLog })),
       logBox,
       el('div', { className: 'hpvn-modal-footer' },
         el('button', { className: 'primary hpvn-btn-full', textContent: 'Đóng Nhật Ký', onclick: closeLog }))));
   logModal.onclick = e => { if (e.target === logModal) closeLog(); };
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && logModal.style.display === 'flex') closeLog(); });
   function closeLog() { logModal.style.display = 'none'; if (typeof window.sync3DBoardOverlays === 'function') window.sync3DBoardOverlays(); }
   function openLog() { logModal.style.display = 'flex'; logBox.scrollTop = 0; if (typeof window.sync3DBoardOverlays === 'function') window.sync3DBoardOverlays(); }
   document.body.append(lobby, turnBar, soloBar, logModal);
@@ -166,22 +175,27 @@
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown']) box.addEventListener(type, e => e.stopPropagation(), { passive: true });
   }
 
+  let barClearanceRaf = 0;
   function syncBottomBarClearance() {
-    let h = 0;
-    if (turnBar.style.display !== 'none') {
-      if (turnBar.classList.contains('open')) {
-        const line = turnBar.querySelector(':scope > .line');
-        const em = turnBar.querySelector('#hpvn-emote-bar');
-        h = (line ? Math.ceil(line.getBoundingClientRect().height) : 34) + (em ? Math.ceil(em.getBoundingClientRect().height + 6) : 0) + 14;
-      } else {
-        h = Math.ceil(turnBar.getBoundingClientRect().height);
+    if (barClearanceRaf) return;
+    barClearanceRaf = requestAnimationFrame(() => {
+      barClearanceRaf = 0;
+      let h = 0;
+      if (turnBar.style.display !== 'none') {
+        if (turnBar.classList.contains('open')) {
+          const line = turnBar.querySelector(':scope > .line');
+          const em = turnBar.querySelector('#hpvn-emote-bar');
+          h = (line ? Math.ceil(line.getBoundingClientRect().height) : 34) + (em ? Math.ceil(em.getBoundingClientRect().height + 6) : 0) + 14;
+        } else {
+          h = Math.ceil(turnBar.getBoundingClientRect().height);
+        }
+      } else if (soloBar.style.display !== 'none') {
+        h = Math.ceil(soloBar.getBoundingClientRect().height);
       }
-    } else if (soloBar.style.display !== 'none') {
-      h = Math.ceil(soloBar.getBoundingClientRect().height);
-    }
-    document.documentElement.classList.toggle('hpvn-has-bottom-bar', h > 0);
-    document.documentElement.style.setProperty('--hpvn-bar-h', `${h > 0 ? Math.max(44, h) : 0}px`);
-    if (typeof window.sync3DBoardOverlays === 'function') window.sync3DBoardOverlays();
+      document.documentElement.classList.toggle('hpvn-has-bottom-bar', h > 0);
+      document.documentElement.style.setProperty('--hpvn-bar-h', `${h > 0 ? Math.max(44, h) : 0}px`);
+      if (typeof window.sync3DBoardOverlays === 'function') window.sync3DBoardOverlays();
+    });
   }
   if (typeof ResizeObserver === 'function') {
     const barRo = new ResizeObserver(syncBottomBarClearance);
@@ -191,6 +205,7 @@
   window.addEventListener('resize', syncBottomBarClearance);
 
   const ORDER = ['lola', 'chen', 'lucrezia', 'hai', 'sau', 'tam', 'muoi', 'angus'];
+  const safeChefImgId = id => (ORDER.includes(id) ? id : 'lola');
   const OFFSETS = { lola: [0, 0], angus: [1.2, 0], chen: [-1.2, 0], lucrezia: [0, 1.2], hai: [0, -1.2], sau: [1.2, 1.2], tam: [-1.2, 1.2], muoi: [1.2, -1.2] };
   const MAX_PLAYERS = 8;
   const inviteCode = (() => { try { return new URL(document.referrer).searchParams.get('room') || ''; } catch { return ''; } })();
@@ -198,18 +213,30 @@
   const INTRO = '⚡ CHẾ ĐỘ ONLINE THỜI GIAN THỰC (REAL-TIME) CHUẨN RIVAL RESTAURANTS! 2–8 người cùng xoay Đĩa bí mật, cùng tranh mua 60 giây đồng thời, nổ ra Đấu Giá Tranh Mua trực tiếp (tạm dừng đồng hồ 60s), đổi đồ & đẩy rác trực tiếp, nấu món đồng loạt. Ai đạt 20⭐ trước thắng ngay!';
   let T = null;
   let busy = false;
+  let lobbyBusy = false;
+  let lobbyReqId = 0;
   let polling = false;
   let pollTimer = null;
+  let pollFailures = 0;
   let usedOnlineTable = false;
   let lastSyncClientMs = 0;
   let lastTickSentAt = 0;
   let activeOnlineOfferId = null;
+  let lastAuctionId = null;
+  let isSpectator = false;
   let syncStatus = 'live'; // 'live' | 'syncing' | 'offline'
   let lastOnlineTickSec = -1;
   let lastEmoteSentAt = 0;
+  const actQueue = [];
   const seenEmoteIds = new Set();
   const QUICK_EMOTES = ['🔥', '😱', '🤝', '😈', '👏', '😂'];
   window.__hpvnOpenLog = () => { if (T) { openLog(); return true; } return false; };
+
+  function clearSoloTimersSafe() {
+    if (typeof window.__vdbClearSoloTimers === 'function') {
+      try { window.__vdbClearSoloTimers(); } catch {}
+    }
+  }
 
   function setSyncState(nextState) {
     if (syncStatus === nextState) return;
@@ -276,8 +303,9 @@
     if (!seatsObj) return '';
     const seat = seatsObj[id];
     if (!seat) return '';
-    if (typeof seat === 'string') return seat;
-    return seat.name || seat.username || seat.displayName || seat.nick || '';
+    const raw = typeof seat === 'string' ? seat : (seat.name || seat.username || seat.displayName || seat.nick || '');
+    // Defense-in-depth sanitization of server display names before sharing with host page globals
+    return String(raw).replace(/[<>&"'`]/g, '').trim().slice(0, 40);
   }
 
   function who(id, seatsObj = T?.view?.seats) {
@@ -304,19 +332,30 @@
       else if (st?.phase === 2) delay = 900;
       else delay = 1500;
     }
+    if (pollFailures > 0) {
+      delay = Math.min(12000, delay * Math.pow(2, Math.min(pollFailures, 3)));
+    }
+    const polledCode = T.code;
     pollTimer = setTimeout(async () => {
-      if (!T || busy || polling || document.visibilityState !== 'visible') { schedulePoll(); return; }
+      if (!T || T.code !== polledCode || busy || polling || document.visibilityState !== 'visible') { schedulePoll(); return; }
       polling = true;
       setSyncState('syncing');
       try {
-        const latest = await call({ op: 'state', code: T.code });
+        const latest = await call({ op: 'state', code: polledCode });
+        pollFailures = 0;
         setSyncState('live');
         if (T && latest && latest.code === T.code) {
+          // Strict monotonic version check: NEVER roll back newer client state on late poll!
+          if (T.view && typeof latest.version === 'number' && typeof T.view.version === 'number' && latest.version < T.view.version) {
+            polling = false;
+            schedulePoll();
+            return;
+          }
           const cur = T.view?.state;
           const nxt = latest.state;
           const lastCurEm = cur?.emotes?.length ? cur.emotes[cur.emotes.length - 1]?.id : null;
           const lastNxtEm = nxt?.emotes?.length ? nxt.emotes[nxt.emotes.length - 1]?.id : null;
-          const changed = !T.view || latest.version !== T.view.version || latest.status !== T.view.status
+          const changed = !T.view || latest.version > T.view.version || latest.status !== T.view.status
             || nxt?.phase !== cur?.phase || nxt?.logN !== cur?.logN
             || Boolean(nxt?.timerPaused) !== Boolean(cur?.timerPaused)
             || Boolean(nxt?.auction) !== Boolean(cur?.auction)
@@ -332,8 +371,15 @@
             lastSyncClientMs = Date.now();
           }
         }
-      } catch {
+      } catch (error) {
+        pollFailures += 1;
         setSyncState('offline');
+        const code = error?.code || '';
+        if (code === 'not-found' || code === 'functions/not-found' || code === 'unauthenticated' || code === 'functions/unauthenticated' || code === 'permission-denied' || code === 'functions/permission-denied') {
+          polling = false;
+          showLobby(error.message || 'Bàn chơi không còn tồn tại hoặc phiên đăng nhập đã hết hạn.');
+          return;
+        }
       }
       polling = false;
       schedulePoll();
@@ -341,8 +387,18 @@
   }
 
   async function showLobby(note = '') {
+    const myReqId = ++lobbyReqId;
     stopPolling();
+    clearSoloTimersSafe();
+    actQueue.length = 0;
+    pollFailures = 0;
     T = null;
+    isSpectator = false;
+    activeOnlineOfferId = null;
+    lastAuctionId = null;
+    lastOnlineTickSec = -1;
+    lastTickSentAt = 0;
+    seenEmoteIds.clear();
     window.__hpvnBellMeta = null;
     window.__hpvnRivalMeta = null;
     if (typeof window.closeStartScreen === 'function') window.closeStartScreen();
@@ -359,6 +415,8 @@
       note ? el('p', { textContent: note, style: 'color:#fca5a5' }) : '', el('p', { textContent: 'Đang tải bàn của bạn…' })));
     let mine = [];
     try { mine = (await call({ op: 'mine' })).tables || []; } catch (error) { note = error.message; }
+    // Abort stale lobby render if user already entered a waiting room, live table, or solo mode!
+    if (myReqId !== lobbyReqId || T || lobby.style.display === 'none') return;
     const tableRows = mine.map(t => {
       const whoLabel = t.status === 'waiting' ? `${t.seated}/${t.size} người` : t.others.length ? `với ${t.others.join(', ')}` : 'với bếp máy';
       const label = `${t.code} · ${BASE[t.myChef]?.avatar || ''} · ${whoLabel}${t.day ? ` · ngày ${t.day}` : ''}`;
@@ -391,8 +449,15 @@
   }
 
   function enterSoloMode() {
+    ++lobbyReqId;
     stopPolling();
+    clearSoloTimersSafe();
+    actQueue.length = 0;
     T = null;
+    isSpectator = false;
+    activeOnlineOfferId = null;
+    lastAuctionId = null;
+    seenEmoteIds.clear();
     window.__hpvnBellMeta = null;
     window.__hpvnRivalMeta = null;
     if (typeof window.closeStartScreen === 'function') window.closeStartScreen();
@@ -404,7 +469,6 @@
     if (typeof closeTransientUI === 'function') closeTransientUI();
     if (typeof modalVictory !== 'undefined' && modalVictory) modalVictory.classList.add('hidden');
     soloBar.style.display = 'block';
-    if (typeof window.renderDailyEventBanner === 'function') window.renderDailyEventBanner(gameState.dailyEvent || null);
     if (btnRestartEl) btnRestartEl.textContent = soloBtnRestartText;
     if (btnRevealDials) btnRevealDials.textContent = soloBtnRevealText;
     if (btnDoneBuying) btnDoneBuying.textContent = soloBtnDoneText;
@@ -418,7 +482,8 @@
       for (const [id, data] of Object.entries(snap.chefs)) {
         if (BASE[id]) {
           delete BASE[id].playerName;
-          Object.assign(BASE[id], data, { deliveryMarket: null, pendingGarbage: 0, garbageBeforeCook: null });
+          delete BASE[id].powerChefId;
+          Object.assign(BASE[id], data, { deliveryMarket: null, pendingGarbage: 0, garbageBeforeCook: null, dumpsterDay: 0 });
         }
       }
       gameState.player = BASE[snap.playerId];
@@ -427,11 +492,17 @@
       gameState.activeChefId = 'lola';
       gameState.day = 1;
       gameState.phase = 1;
+      gameState.aiShoppedDay = 0;
+      gameState.botTradeOfferedDay = 0;
+      gameState.dailyEvent = null;
+      gameState.gameLog = [];
+      gameState.dayHistory = [];
       gameState.closedMarkets = [];
       gameState.dumpster = snap.dumpster;
       gameState.hotSeat = false;
       gameState.gameOver = false;
       gameState.winner = null;
+      if (typeof window.rollDailyEventSolo === 'function') window.rollDailyEventSolo(true);
       for (const k of MARKET_KEYS) {
         if (gameState.markets[k] && snap.markets[k]) {
           gameState.markets[k].shelf = snap.markets[k].shelf;
@@ -455,7 +526,7 @@
       [panel1, panel2, panel3].forEach((panel, i) => panel.classList.toggle('hidden', i !== 0));
       if (btnRevealDials) btnRevealDials.disabled = false;
       if (typeof timerDisplay !== 'undefined' && timerDisplay) timerDisplay.innerText = '01:00';
-      if (typeof sandTimerFill !== 'undefined' && sandTimerFill) sandTimerFill.style.width = '100%';
+      if (typeof sandTimerFill !== 'undefined' && sandTimerFill) sandTimerFill.style.transform = 'scaleX(1)';
       syncDestButtons();
       if (typeof window.syncDeckPhaseAttr === 'function') window.syncDeckPhaseAttr();
       updateHUDStats();
@@ -464,6 +535,7 @@
       if (typeof window.focusGameStage === 'function') window.focusGameStage('overview');
       else if (typeof tweenCamera === 'function') tweenCamera(0, 42, 28, 0, 0, 3.0);
     }
+    if (typeof window.renderDailyEventBanner === 'function') window.renderDailyEventBanner(gameState.dailyEvent || null);
     if (typeof window.renderRivalTabletopFlanks === 'function') window.renderRivalTabletopFlanks(true);
     syncBottomBarClearance();
   }
@@ -488,23 +560,43 @@
   }
 
   async function createTable(seat, size, restaurant) {
+    if (lobbyBusy) return;
+    lobbyBusy = true;
     const payload = { op: 'create', seat, size };
     if (restaurant) payload.restaurant = restaurant;
     try { enter(await call(payload)); } catch (error) { showLobby(error.message); }
+    finally { lobbyBusy = false; }
   }
-  async function startTable() { try { enter(await call({ op: 'start', code: T.code })); } catch (error) { showLobby(error.message); } }
+  async function startTable() {
+    if (lobbyBusy || !T) return;
+    lobbyBusy = true;
+    try { enter(await call({ op: 'start', code: T.code })); } catch (error) { showLobby(error.message); }
+    finally { lobbyBusy = false; }
+  }
   async function joinTable(code) {
+    if (lobbyBusy) return;
     if (!/^[A-Z0-9]{6}$/.test(code)) { showLobby('Mã bàn có 6 ký tự.'); return; }
+    lobbyBusy = true;
     try { enter(await call({ op: 'join', code })); } catch (error) { showLobby(error.message); }
+    finally { lobbyBusy = false; }
   }
-  async function openTable(code) { try { enter(await call({ op: 'state', code })); } catch (error) { showLobby(error.message); } }
+  async function openTable(code) {
+    if (lobbyBusy) return;
+    lobbyBusy = true;
+    try { enter(await call({ op: 'state', code })); } catch (error) { showLobby(error.message); }
+    finally { lobbyBusy = false; }
+  }
 
   // ---------- 3D board pieces ----------
   const seatBox = document.getElementById('btn-seat-lola')?.parentElement;
   const btnOpenPairing = document.getElementById('btn-open-pairing');
   const STANDEES = { lola: chefLola, angus: chefAngus, chen: chefChen, lucrezia: chefLucrezia };
   const DIALS = { angus: rivalDialAngus, chen: rivalDialChen, lucrezia: rivalDialLucrezia };
-  const spareDial = createPhysicalMovementDial('');
+  let spareDial = null;
+  function getSpareDial() {
+    if (!spareDial) spareDial = createPhysicalMovementDial('');
+    return spareDial;
+  }
   function standeeOf(id) {
     if (!STANDEES[id]) {
       const c = BASE[id] || { short: id, avatar: '👨‍🍳', colorHex: '#f59e0b' };
@@ -519,10 +611,20 @@
   }
 
   function enter(view) {
+    ++lobbyReqId;
+    clearSoloTimersSafe();
     usedOnlineTable = true;
     if (seatBox) seatBox.style.display = 'none';
     if (btnOpenPairing) btnOpenPairing.style.display = 'none';
     const first = !T || T.code !== view.code || !T.view?.state;
+    if (first) {
+      seenEmoteIds.clear();
+      activeOnlineOfferId = null;
+      lastAuctionId = null;
+      lastOnlineTickSec = -1;
+      lastTickSentAt = 0;
+      actQueue.length = 0;
+    }
     T = { code: view.code, view: first ? null : T.view };
     if (view.status === 'waiting') {
       document.documentElement.classList.remove('hpvn-online-active');
@@ -540,7 +642,15 @@
   function computeRemainingMs(st) {
     if (!st || st.phase !== 2) return 0;
     const base = typeof st.phase2RemainingMs === 'number' ? st.phase2RemainingMs : 60000;
-    if (st.timerPaused || st.auction) return base;
+    if (st.auction) return base;
+    if (st.timerPaused) {
+      if (st.pauseReason === 'action' && typeof st.pauseUntilMs === 'number' && typeof st.serverNow === 'number') {
+        const pauseLeft = Math.max(0, st.pauseUntilMs - st.serverNow);
+        const elapsedSinceSync = Math.max(0, Date.now() - lastSyncClientMs);
+        if (elapsedSinceSync > pauseLeft) return Math.max(0, base - (elapsedSinceSync - pauseLeft));
+      }
+      return base;
+    }
     return Math.max(0, base - Math.max(0, Date.now() - lastSyncClientMs));
   }
 
@@ -569,7 +679,8 @@
     const isPaused = !!(st.timerPaused || st.auction);
     if (typeof timerPausedPill !== 'undefined' && timerPausedPill) timerPausedPill.classList.toggle('hidden', !isPaused);
     if (typeof sandTimerFill !== 'undefined' && sandTimerFill) {
-      sandTimerFill.style.width = `${Math.max(0, Math.min(100, (remMs / 60000) * 100))}%`;
+      const pct = Math.max(0, Math.min(1, remMs / 60000));
+      sandTimerFill.style.transform = `scaleX(${pct})`;
       sandTimerFill.classList.toggle('paused', isPaused);
     }
     if (typeof update3DSandTimer === 'function') update3DSandTimer(remMs / 60000);
@@ -586,12 +697,18 @@
       lastOnlineTickSec = -1;
     }
 
+    // Staggered primary ticker election prevents 8-client simultaneous tick storms & hidden-tab ticking!
+    if (document.visibilityState !== 'visible' || isSpectator) return;
+    const myRank = Math.max(0, (st.humans || []).indexOf(T.view.myChef));
+    const staggerMs = myRank * 900;
+
     // Update live auction gavel countdown text if open
     if (st.auction) {
-      const aRem = Math.ceil(computeAuctionRemainingMs(st.auction) / 1000);
+      const aRemMs = computeAuctionRemainingMs(st.auction);
+      const aRem = Math.ceil(aRemMs / 1000);
       const logEl = document.getElementById('bid-log-text');
       if (logEl && logEl.dataset.baseMsg) logEl.textContent = `${logEl.dataset.baseMsg} (⏳ Gõ búa sau ${aRem}s)`;
-      if (aRem <= 0 && !busy && Date.now() - lastTickSentAt > 1200) {
+      if (aRemMs <= 0 && !busy && Date.now() - lastTickSentAt > 1400 + staggerMs) {
         lastTickSentAt = Date.now();
         act('tick');
       }
@@ -599,9 +716,9 @@
     }
 
     // Trigger server clock sync when 60s timer hits 0 OR ~8s bot shop threshold passes
-    if (!isPaused && !busy && Date.now() - lastTickSentAt > 1500) {
+    if (!isPaused && !busy && Date.now() - lastTickSentAt > 1600 + staggerMs) {
       const elapsed = 60000 - remMs;
-      if (remMs <= 0 || (elapsed >= 8500 && st.botShoppedDay !== st.day)) {
+      if (remMs <= 0 || (elapsed >= 8500 + staggerMs && st.botShoppedDay !== st.day)) {
         lastTickSentAt = Date.now();
         act('tick');
       }
@@ -614,27 +731,31 @@
     if (!dlg) return;
     const auc = st.auction;
     if (!auc) {
+      lastAuctionId = null;
       if (dlg.open) dlg.close();
       return;
     }
-    const amBidder = auc.bidders.includes(me) && !auc.folded.includes(me);
+    const amBidder = !isSpectator && auc.bidders.includes(me) && !auc.folded.includes(me);
     if (!amBidder) {
       if (dlg.open) dlg.close();
       return;
     }
     const leaderChef = BASE[auc.leader] || { avatar: '👨‍🍳', name: auc.leader };
     const rivalsList = auc.bidders.filter(id => id !== me).map(id => `${BASE[id]?.avatar || ''} ${who(id)}${auc.folded.includes(id) ? ' (Bỏ)' : ''}`).join(', ');
-    document.getElementById('bid-item-emoji').textContent = auc.card?.emoji || '📦';
-    document.getElementById('bid-item-name').textContent = `${auc.card?.name || ''} (Gốc $${auc.baseCost})`;
-    document.getElementById('bid-competitors').textContent = `Tranh trực tiếp với: ${rivalsList}`;
-    document.getElementById('bid-current-price').textContent = `$${auc.currentBid}`;
-    document.getElementById('bid-current-leader').textContent = `Đang dẫn đầu: ${auc.leader === me ? '👑 BẠN' : `${leaderChef.avatar} ${who(auc.leader)}`}`;
+    const setTxt = (id, txt) => { const n = document.getElementById(id); if (n) n.textContent = txt; };
+    setTxt('bid-item-emoji', auc.card?.emoji || '📦');
+    setTxt('bid-item-name', `${auc.card?.name || ''} (Gốc $${auc.baseCost})`);
+    setTxt('bid-competitors', `Tranh trực tiếp với: ${rivalsList}`);
+    setTxt('bid-current-price', `$${auc.currentBid}`);
+    setTxt('bid-current-leader', `Đang dẫn đầu: ${auc.leader === me ? '👑 BẠN' : `${leaderChef.avatar} ${who(auc.leader)}`}`);
     const logEl = document.getElementById('bid-log-text');
     const baseMsg = auc.leader === me
       ? `👑 Bạn đang dẫn đầu $${auc.currentBid}! Chờ đối thủ nâng giá hoặc gõ búa!`
       : `⚔️ ${who(auc.leader)} đang dẫn đầu $${auc.currentBid}! Bạn nâng giá hay bỏ cuộc?`;
-    logEl.dataset.baseMsg = baseMsg;
-    logEl.textContent = `${baseMsg} (⏳ Gõ búa sau ${Math.ceil(computeAuctionRemainingMs(auc) / 1000)}s)`;
+    if (logEl) {
+      logEl.dataset.baseMsg = baseMsg;
+      logEl.textContent = `${baseMsg} (⏳ Gõ búa sau ${Math.ceil(computeAuctionRemainingMs(auc) / 1000)}s)`;
+    }
 
     const myMoney = st.chefs[me]?.money || 0;
     const btn50 = document.getElementById('btn-bid-raise-50');
@@ -643,17 +764,22 @@
     if (btn50) btn50.disabled = auc.leader === me || myMoney < auc.currentBid + 50;
     if (btn100) btn100.disabled = auc.leader === me || myMoney < auc.currentBid + 100;
     if (btnFold) btnFold.disabled = auc.leader === me;
+    const isFreshAuction = lastAuctionId !== auc.id;
+    lastAuctionId = auc.id;
+    if (isFreshAuction && typeof closeTransientUI === 'function') closeTransientUI();
     if (!dlg.open) {
-      playSound('gavel');
-      if (window.VdbAAA?.vfx?.gavelSmash) window.VdbAAA.vfx.gavelSmash();
-      dlg.showModal();
+      if (isFreshAuction) {
+        playSound('gavel');
+        if (window.VdbAAA?.vfx?.gavelSmash) window.VdbAAA.vfx.gavelSmash();
+      }
+      try { dlg.showModal(); } catch {}
     }
   }
 
   function syncIncomingHumanOffer(st, me) {
     const banner = document.getElementById('banner-bot-trade');
     if (!banner) return;
-    const incoming = (st.offers || []).find(o => o.to === me);
+    const incoming = !isSpectator ? (st.offers || []).find(o => o.to === me) : null;
     if (!incoming || st.phase !== 2) {
       if (activeOnlineOfferId) { banner.classList.add('hidden'); activeOnlineOfferId = null; }
       return;
@@ -665,38 +791,47 @@
     const pAv = document.getElementById('bot-trade-avatar');
     if (pImg) {
       pImg.style.display = '';
-      pImg.src = `./images/chefs/${incoming.from}.webp`;
+      pImg.src = `./images/chefs/${safeChefImgId(incoming.from)}.webp`;
       pImg.alt = fromChef.name;
     }
     if (pAv) {
       pAv.style.display = 'none';
       pAv.textContent = fromChef.avatar;
     }
-    document.getElementById('bot-trade-title').textContent = `📨 ${who(incoming.from).toUpperCase()} GỬI KÈO TRỰC TIẾP!`;
-    document.getElementById('bot-trade-desc').textContent = `Đề nghị đổi: ${incoming.label}`;
+    const tEl = document.getElementById('bot-trade-title');
+    const dEl = document.getElementById('bot-trade-desc');
+    if (tEl) tEl.textContent = `📨 ${who(incoming.from).toUpperCase()} GỬI KÈO TRỰC TIẾP!`;
+    if (dEl) dEl.textContent = `Đề nghị đổi: ${incoming.label}`;
     banner.classList.remove('hidden');
     if (isNew) playSound('bell');
   }
 
   function apply(view, first = false) {
+    if (!T) return;
     const before = first ? null : T.view;
     T.view = view;
     lastSyncClientMs = Date.now();
     const st = view.state;
-    const me = view.myChef;
     const seated = (st.turnOrder || ORDER).filter(id => st.chefs[id]);
+    isSpectator = !(view.myChef && st.chefs[view.myChef] && BASE[view.myChef]);
+    const me = !isSpectator ? view.myChef : (seated[0] || 'lola');
     const phaseChanged = first || before?.state?.phase !== st.phase || before?.state?.day !== st.day;
     const locChanged = !first && before?.state?.chefs?.[me]?.currentLocation !== st.chefs?.[me]?.currentLocation;
     const prevLikes = before?.state?.chefs?.[me]?.likes ?? null;
     const prevMoney = before?.state?.chefs?.[me]?.money ?? null;
     const prevMilestones = (before?.state?.chefs?.[me]?.unlockedMilestones || []).length;
+    const prevMyDial = before?.state?.myDial ?? null;
 
     for (const [id, chef] of Object.entries(st.chefs)) {
       const base = BASE[id];
+      if (!base) continue;
       base.playerName = getPlayerName(id);
       let dest = chef.currentLocation;
       if (id === me && st.phase === 1) {
-        dest = st.myDial || (!first ? base.selectedDestination : chef.currentLocation);
+        // Preserve local uncommitted Phase 1 market re-selection unless myDial changed on server or phase changed!
+        if (first || phaseChanged) dest = st.myDial || chef.currentLocation;
+        else if (st.myDial !== prevMyDial) dest = st.myDial || chef.currentLocation;
+        else dest = base.selectedDestination || st.myDial || chef.currentLocation;
       }
       const restMeta = (typeof RESTAURANTS !== 'undefined' && RESTAURANTS[chef.restaurantId]) || null;
       const keepDelivery = (id === me && st.phase === 2 && !chef.deliveryUsedToday && base.deliveryMarket && base.deliveryMarket !== chef.currentLocation)
@@ -710,8 +845,8 @@
         actionCards: id === me ? (chef.actionCards || []) : Array.from({ length: chef.actionCardCount || 0 }, (_, i) => ({ id: `hidden-${i}` })),
       });
     }
-    gameState.player = BASE[me];
-    gameState.rivals = seated.filter(id => id !== me).map(id => BASE[id]);
+    gameState.player = BASE[me] || BASE.lola;
+    gameState.rivals = seated.filter(id => id !== me && BASE[id]).map(id => BASE[id]);
     gameState.day = st.day;
     gameState.phase = st.phase;
     gameState.dailyEvent = st.dailyEvent || null;
@@ -728,8 +863,8 @@
           if (!slot || !slot.card) return null;
           const cl = slot.claimedBy || st.claims?.[`${key}|${idx}`] || null;
           return {
-            ...slot.card, slotIdx: idx, pos: gm.slotPositions?.[idx],
-            claimedBy: cl ? { id: cl.id, name: BASE[cl.id]?.name || cl.id, avatar: BASE[cl.id]?.avatar || '👤', baseCost: cl.baseCost, bribeCost: cl.bribeCost || 50, itemInstanceId: cl.itemInstanceId } : null,
+            ...slot.card, market: key, slotIdx: idx, pos: gm.slotPositions?.[idx],
+            claimedBy: cl ? { id: cl.id, name: BASE[cl.id]?.name || cl.id, avatar: BASE[cl.id]?.avatar || '👤', baseCost: cl.baseCost, bribeCost: cl.bribeCost || 50, itemInstanceId: cl.itemInstanceId, fromAuction: !!cl.fromAuction, locked: !!cl.locked } : null,
           };
         });
       }
@@ -743,11 +878,13 @@
       const was = before?.state?.chefs?.[id]?.currentLocation;
       const now = st.chefs[id].currentLocation;
       if (first || was !== now || (before?.state?.phase === 1 && st.phase === 2)) {
-        const pos = gameState.markets[now].pos;
-        const [ox, oz] = OFFSETS[id];
-        animateStandeeTo(standeeOf(id), { x: pos.x + ox, z: pos.z + oz });
-        setDialNeedle(dialForChef(BASE[id]), now, !first);
-        if (st.phase >= 2) flipDial(dialForChef(BASE[id]), true);
+        const pos = gameState.markets[now]?.pos;
+        const [ox, oz] = OFFSETS[id] || [0, 0];
+        if (pos) animateStandeeTo(standeeOf(id), { x: pos.x + ox, z: pos.z + oz });
+        if (BASE[id]) {
+          setDialNeedle(dialForChef(BASE[id]), now, !first);
+          if (st.phase >= 2) flipDial(dialForChef(BASE[id]), true);
+        }
       }
     }
     if (st.phase === 1) {
@@ -850,12 +987,15 @@
     const p = gameState.player;
 
     if (shown === 1) {
+      if (moved && typeof closeTransientUI === 'function') closeTransientUI();
       const locked = !!st.myDial;
       const lockedCnt = (st.dialReady || []).filter(id => (st.humans || []).includes(id)).length;
-      btnRevealDials.disabled = false;
-      btnRevealDials.textContent = locked
-        ? `⏳ ĐÃ KHÓA (${lockedCnt}/${totalH}) · ĐỔI CHỢ`
-        : '🛎️ KHÓA ĐĨA BÍ MẬT!';
+      btnRevealDials.disabled = isSpectator;
+      btnRevealDials.textContent = isSpectator
+        ? `👁️ KHÁN GIẢ (${lockedCnt}/${totalH} đã khóa)`
+        : locked
+          ? `⏳ ĐÃ KHÓA (${lockedCnt}/${totalH}) · ĐỔI CHỢ`
+          : '🛎️ KHÓA ĐĨA BÍ MẬT!';
       if (moved) {
         if (typeof window.focusGameStage === 'function') window.focusGameStage('overview');
         else tweenCamera(0, 42, 28, 0, 0, 3.0);
@@ -863,23 +1003,31 @@
     } else if (shown === 2) {
       if (moved || locChanged) {
         if (moved) {
+          if (typeof closeTransientUI === 'function') closeTransientUI();
           turnBar.classList.remove('open');
           closeLog();
         }
-        const pos = gameState.markets[p.currentLocation].pos;
-        if (typeof window.focusGameStage === 'function') {
-          window.focusGameStage(p.currentLocation === 'island' ? 'island' : 'market', pos);
-        } else {
-          tweenCamera(pos.x, 32, pos.z + 14, pos.x, 0, pos.z);
+        const pos = gameState.markets[p.currentLocation]?.pos;
+        if (pos) {
+          if (typeof window.focusGameStage === 'function') {
+            window.focusGameStage(p.currentLocation === 'island' ? 'island' : 'market', pos);
+          } else {
+            tweenCamera(pos.x, 32, pos.z + 14, pos.x, 0, pos.z);
+          }
         }
       }
-      marketTitle.innerText = gameState.markets[p.currentLocation].name.toUpperCase();
+      if (gameState.markets[p.currentLocation]) {
+        marketTitle.innerText = gameState.markets[p.currentLocation].name.toUpperCase();
+      }
       if (typeof updateBuyQuotaText === 'function') updateBuyQuotaText();
       const doneMe = (st.readyDone || []).includes(me);
       const doneCnt = (st.readyDone || []).length;
-      btnDoneBuying.textContent = doneMe
-        ? `✅ Đã Xong (${doneCnt}/${totalH})`
-        : `🔔 Rung Chuông (${doneCnt}/${totalH})`;
+      btnDoneBuying.disabled = isSpectator;
+      btnDoneBuying.textContent = isSpectator
+        ? `👁️ KHÁN GIẢ (${doneCnt}/${totalH})`
+        : doneMe
+          ? `✅ Đã Xong (${doneCnt}/${totalH})`
+          : `🔔 Rung Chuông (${doneCnt}/${totalH})`;
       renderMarketShelf();
       updateContestedAlert();
     } else if (shown === 3) {
@@ -890,9 +1038,12 @@
       }
       const readyMe = (st.readyNextDay || []).includes(me);
       const readyCnt = (st.readyNextDay || []).length;
-      btnNextDay.textContent = readyMe
-        ? `⏳ Đã sẵn sàng (${readyCnt}/${totalH}) — Chờ đối thủ nấu xong`
-        : `☀️ Sẵn Sàng Sang Ngày Mới (${readyCnt}/${totalH})`;
+      btnNextDay.disabled = isSpectator;
+      btnNextDay.textContent = isSpectator
+        ? `👁️ KHÁN GIẢ (${readyCnt}/${totalH})`
+        : readyMe
+          ? `⏳ Đã sẵn sàng (${readyCnt}/${totalH}) — Chờ đối thủ nấu xong`
+          : `☀️ Sẵn Sàng Sang Ngày Mới (${readyCnt}/${totalH})`;
     }
     if (typeof window.renderTabletopZone === 'function') window.renderTabletopZone();
     if (typeof window.renderRivalTabletopFlanks === 'function') window.renderRivalTabletopFlanks();
@@ -996,7 +1147,7 @@
     const vEm = document.getElementById('victory-portrait-emoji');
     if (vImg) {
       vImg.style.display = '';
-      vImg.src = `./images/chefs/${st.winner}.webp`;
+      vImg.src = `./images/chefs/${safeChefImgId(st.winner)}.webp`;
       vImg.alt = winner.name;
     }
     if (vEm) {
@@ -1023,12 +1174,16 @@
     if (window.VdbAAA?.vfx?.victoryConfetti) window.VdbAAA.vfx.victoryConfetti();
   }
 
-  async function refresh() {
-    if (!T || busy) return;
+  async function refresh(allowWhileBusy = false) {
+    if (!T || (!allowWhileBusy && busy)) return;
+    const targetCode = T.code;
     setSyncState('syncing');
     try {
-      const latest = await call({ op: 'state', code: T.code });
+      const latest = await call({ op: 'state', code: targetCode });
+      pollFailures = 0;
       setSyncState('live');
+      if (!T || T.code !== targetCode || !latest || latest.code !== targetCode) return;
+      if (T.view && typeof latest.version === 'number' && typeof T.view.version === 'number' && latest.version < T.view.version) return;
       enter(latest);
     } catch (error) {
       setSyncState('offline');
@@ -1036,34 +1191,67 @@
     }
   }
 
-  // Concurrent-safe act() with automatic 1-time retry on version conflict ('functions/aborted')
-  async function act(action, args = {}, retried = false) {
-    if (!T || busy) return null;
-    busy = true;
+  // Concurrent-safe FIFO act() queue: user clicks are NEVER silently dropped during background tick/emote!
+  function act(action, args = {}) {
+    if (!T) return Promise.resolve(null);
+    if (isSpectator && action !== 'emote') {
+      setToast('👁️ Bạn đang ở chế độ khán giả.', true);
+      return Promise.resolve(null);
+    }
+    if (action === 'tick' && (busy || actQueue.length > 0)) return Promise.resolve(null);
+    if (actQueue.length >= 6) return Promise.resolve(null);
+    return new Promise(resolve => {
+      actQueue.push({ action, args, resolve, code: T.code });
+      drainActQueue();
+    });
+  }
+
+  async function runSingleAct(action, args, targetCode, retried = false) {
+    if (!T || T.code !== targetCode || !T.view) return null;
     setSyncState('syncing');
     try {
-      const answer = await call({ op: 'act', code: T.code, version: T.view.version, step: action, args });
+      const answer = await call({ op: 'act', code: targetCode, version: T.view.version, step: action, args });
+      pollFailures = 0;
       setSyncState('live');
+      if (!T || T.code !== targetCode) return null;
       apply(answer);
-      return answer.result;
+      return answer.result !== undefined ? answer.result : {};
     } catch (error) {
       if (error.code === 'functions/aborted' && !retried) {
-        busy = false;
-        await refresh();
-        if (action !== 'tick') return act(action, args, true);
+        await refresh(true);
+        if (action !== 'tick' && T && T.code === targetCode) {
+          return runSingleAct(action, args, targetCode, true);
+        }
         return null;
       }
-      setSyncState('live');
+      const isNetErr = !error.code || error.code === 'unavailable' || error.code === 'functions/unavailable' || /phản hồi/i.test(error.message || '');
+      setSyncState(isNetErr ? 'offline' : 'live');
       if (action !== 'tick') {
         playSound('error');
         setToast(`⚠️ ${error.message}`, true);
       }
       return null;
-    } finally { busy = false; }
+    }
+  }
+
+  async function drainActQueue() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (actQueue.length > 0) {
+        const job = actQueue.shift();
+        const res = await runSingleAct(job.action, job.args, job.code, false);
+        job.resolve(res);
+      }
+    } finally {
+      busy = false;
+    }
   }
 
   async function leaveTable() {
-    const msg = T.view.status === 'waiting' ? 'Rời bàn chờ này?' : 'Rời bàn này? Bếp máy sẽ tự động chơi thay vị trí của bạn.';
+    if (!T || lobbyBusy) return;
+    const targetCode = T.code;
+    const msg = T.view?.status === 'waiting' ? 'Rời bàn chờ này?' : 'Rời bàn này? Bếp máy sẽ tự động chơi thay vị trí của bạn.';
     let ok = true;
     if (typeof window.rrConfirm === 'function') {
       ok = await window.rrConfirm({
@@ -1075,22 +1263,27 @@
         danger: true,
       });
     }
-    if (!ok) return;
-    try { await call({ op: 'leave', code: T.code }); showLobby(); } catch (error) { setToast(`⚠️ ${error.message}`, true); }
+    if (!ok || !T || T.code !== targetCode) return;
+    lobbyBusy = true;
+    try { await call({ op: 'leave', code: targetCode }); showLobby(); } catch (error) { setToast(`⚠️ ${error.message}`, true); }
+    finally { lobbyBusy = false; }
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { refresh(); schedulePoll(); }
-    else stopPolling();
+    if (document.visibilityState === 'visible') {
+      if (T) refresh().finally(() => schedulePoll());
+    } else {
+      stopPolling();
+    }
   });
 
   // ---------- Hook ALL game actions to the real-time server ----------
-  const marketKeyOf = card => Object.keys(gameState.markets).find(key => (gameState.markets[key].cards || []).includes(card));
+  const marketKeyOf = card => (card && card.market) || Object.keys(gameState.markets).find(key => (gameState.markets[key].cards || []).includes(card));
   const original = {
     buyIngredientCard, buyShelfCard, disposeGarbageAtIsland, sellChocolateAtIsland, useChefPower,
     cookRecipe, trashIngredient, setupTargetSelector, dialForChef, updateLeaderboardUI,
   };
 
-  dialForChef = chef => (!T ? original.dialForChef(chef) : chef === gameState.player ? playerDial : DIALS[chef?.id] || spareDial);
+  dialForChef = chef => (!T ? original.dialForChef(chef) : chef === gameState.player ? playerDial : DIALS[chef?.id] || getSpareDial());
 
   const ribbon = document.getElementById('lead-p-likes')?.closest('div');
   const soloRibbonNodes = ribbon ? [...ribbon.childNodes] : [];
@@ -1134,7 +1327,7 @@
     const t = targetId || gameState.rivals.find(r => r.currentLocation === gameState.player.currentLocation)?.id;
     return act('chefPower', { target: t });
   };
-  cookRecipe = (recipe, useAddon = false) => (T ? act('cook', { recipeId: recipe.id, useAddon: !!useAddon }) : original.cookRecipe(recipe, useAddon));
+  cookRecipe = (recipe, useAddon = false, preferTofu = false) => (T ? act('cook', { recipeId: recipe.id, useAddon: !!useAddon, preferTofu: !!preferTofu }) : original.cookRecipe(recipe, useAddon, preferTofu));
   trashIngredient = itemId => (T ? act('trash', { itemId }) : original.trashIngredient(itemId));
 
   const intercept = (node, run) => node?.addEventListener('click', event => {
@@ -1181,8 +1374,18 @@
     if (typeof modalVictory !== 'undefined' && modalVictory) modalVictory.classList.add('hidden');
     showLobby();
   });
+  intercept(document.getElementById('btn-open-start-screen'), () => showLobby());
+  intercept(document.getElementById('btn-victory-home'), () => {
+    if (typeof modalVictory !== 'undefined' && modalVictory) modalVictory.classList.add('hidden');
+    showLobby();
+  });
   intercept(btnBuyUpgrade, () => { const u = selectedUpgrade; closeUpgradeShop(); if (u) act('upgrade', { id: u.id }); });
-  intercept(btnClaimDumpster, () => { const idx = selectedDumpsterItem; closeDumpsterModal(); if (idx !== null) act('dumpster', { index: idx }); });
+  intercept(btnClaimDumpster, () => {
+    const idx = selectedDumpsterItem;
+    const expectedName = idx !== null && gameState.dumpster?.[idx]?.name ? gameState.dumpster[idx].name : undefined;
+    closeDumpsterModal();
+    if (idx !== null) act('dumpster', { index: idx, expectedName });
+  });
   intercept(btnExecuteAction, () => {
     const card = selectedActionCard, target = selectedActionTarget;
     closeActionCardsModal();
@@ -1191,12 +1394,13 @@
   intercept(btnSubmitTrade, () => {
     if (!selectedPlayerOffer || !selectedRivalRequest) { setToast('⚠️ Chọn 1 mục bạn đưa và 1 mục bạn yêu cầu!', true); return; }
     const args = { give: part(selectedPlayerOffer), want: part(selectedRivalRequest) };
-    const human = T.view.state.humans.includes(selectedRivalId);
+    const human = (T?.view?.state?.humans || []).includes(selectedRivalId);
     closeBarterModal();
     act(human ? 'offer' : 'trade', human ? { to: selectedRivalId, ...args } : { with: selectedRivalId, ...args })
       .then(result => {
+        if (result === null) return;
         if (human) setToast('📨 Đã gửi kèo trực tiếp — đối thủ thấy popup ngay lập tức!');
-        else if (result) setToast(result.accepted ? '🤝 Đối thủ đồng ý đổi!' : '❌ Đối thủ từ chối kèo này.', !result.accepted);
+        else setToast(result.accepted ? '🤝 Đối thủ đồng ý đổi!' : '❌ Đối thủ từ chối kèo này.', !result.accepted);
       });
   });
 

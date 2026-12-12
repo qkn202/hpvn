@@ -134,7 +134,7 @@ test('strict 1 Action Card per day + brief 3s timer pause', () => {
   E.act(s, 'lola', 'move', { to: 'fruit' }, t0);
   E.act(s, 'angus', 'move', { to: 'chop' }, t0);
   E.act(s, 'lola', 'play', { cardId: s.chefs.lola.actionCards[0].id }, t0 + 1000);
-  assert.equal(s.chefs.lola.money, 500);
+  assert.equal(s.chefs.lola.money, 600);
   assert.equal(s.timerPaused, true);
   assert.equal(s.pauseReason, 'action');
   refused(() => E.act(s, 'lola', 'play', { cardId: s.chefs.lola.actionCards[0].id }, t0 + 2000), /tối đa 1 Thẻ Hành Động/);
@@ -531,7 +531,7 @@ test('End-Game Analytics: dayHistory snapshots & per-chef stats (auctionsWon, tr
   assert.equal(typeof s.dayHistory[0].likes.lola, 'number');
   assert.equal(typeof s.dayHistory[0].money.angus, 'number');
 
-  // 4. Instant 20⭐ victory on Day 2 -> dayHistory includes Day 2 with winner >= 20⭐!
+  // 4. Simultaneous Phase 3 20⭐ victory on Day 2 (waits for other humans to finish Phase 3, then resolves cleanly!)
   E.act(s, 'lola', 'move', { to: 'island' }, t0 + 4000);
   E.act(s, 'angus', 'move', { to: 'island' }, t0 + 4000);
   E.act(s, 'lola', 'done', {}, t0 + 4100);
@@ -543,6 +543,9 @@ test('End-Game Analytics: dayHistory snapshots & per-chef stats (auctionsWon, tr
   lola.activeRecipes = [winDish];
   lola.inventory = [R.item(s, 'Bánh Mì Sài Gòn'), R.item(s, 'Rau Thơm & Dưa Leo')];
   E.act(s, 'lola', 'cook', { recipeId: winDish.id }, t0 + 4500);
+  assert.equal(s.over, false, 'multi-human Phase 3 waits for remaining humans before ending');
+  E.act(s, 'lola', 'end', {}, t0 + 4600);
+  E.act(s, 'angus', 'end', {}, t0 + 4700);
   assert.equal(s.over, true);
   assert.equal(s.winner, 'lola');
 
@@ -584,4 +587,199 @@ test('200-game stress test across ALL 3 AI difficulties (easy/normal/master) + D
     assert.ok(v.stats[s.winner], `winner stats present (seed=${seed})`);
   }
   assert.equal(seenEvents.size, 10, 'all 10 Daily Events appeared across the 200-game stress test');
+});
+
+// ==================== AAA SECURITY, ANTI-CHEAT & FAIRNESS REGRESSION TESTS ====================
+
+test('P0-2 & P0-3 Anti-Cheat: Auction blocks side-channel OPS, forbids leader fold, and cancels cleanly on leader leave', () => {
+  const t0 = 90_000;
+  const s = E.newGame(1001, ['lola', 'angus'], { nowMs: t0, events: false });
+  s.chefs.lola.money = 800;
+  s.chefs.angus.money = 800;
+  s.chefs.lola.actionCards = [R.actionCard(s, 'lucky_money')];
+  E.act(s, 'lola', 'move', { to: 'chop' }, t0);
+  E.act(s, 'angus', 'move', { to: 'chop' }, t0);
+
+  // Start live auction
+  E.act(s, 'lola', 'buy', { market: 'chop', slotIndex: 0 }, t0 + 500);
+  assert.ok(s.auction, 'live auction active');
+
+  // P0-2: Side-channel OPS MUST be rejected during live auction
+  refused(() => E.act(s, 'lola', 'offer', { to: 'angus', give: { money: 700 }, want: { money: 50 } }, t0 + 600), /Đấu Giá/);
+  refused(() => E.act(s, 'lola', 'trade', { with: 'chen', give: { money: 200 }, want: { item: s.chefs.chen.inventory[0].id } }, t0 + 700), /Đấu Giá/);
+  refused(() => E.act(s, 'lola', 'play', { cardId: s.chefs.lola.actionCards[0].id }, t0 + 800), /Đấu Giá/);
+  refused(() => E.act(s, 'angus', 'chefPower', { target: 'lola' }, t0 + 900), /Đấu Giá/);
+  refused(() => E.act(s, 'lola', 'trash', { itemId: s.chefs.lola.inventory[0].id }, t0 + 950), /Đấu Giá/);
+
+  // P0-3: Auction leader CANNOT fold to force-charge unwilling bystander!
+  refused(() => E.act(s, 'lola', 'fold', {}, t0 + 1000), /người dẫn đầu/);
+  assert.equal(s.chefs.angus.money, 800, 'angus not forced to buy');
+
+  // Leader leaving when no one else bid cancels auction cleanly without charging bystander
+  E.leave(s, 'lola', t0 + 1100);
+  assert.equal(s.auction, null);
+  assert.equal(s.chefs.angus.money, 800, 'angus still has $800 after initiator leaves');
+});
+
+test('P0-4 Anti-Cheat: Bot trade robbery ($200->$1500, $1 brute-force, VIP Chocolate underpay, Master garbage) blocked', () => {
+  const t0 = 95_000;
+  const s = E.newGame(1002, ['lola'], { nowMs: t0, difficulty: 'master', events: false });
+  E.act(s, 'lola', 'move', { to: 'fruit' }, t0);
+  const bot = s.chefs.chen;
+  bot.money = 1500;
+  s.chefs.lola.money = 600;
+  s.chefs.lola.garbage = 2;
+
+  // Cash-for-cash rejected outright
+  refused(() => E.act(s, 'lola', 'trade', { with: 'chen', give: { money: 200 }, want: { money: 1500 } }, t0 + 100), /tiền lấy tiền/);
+
+  // VIP Chocolate ($650) protected against $250 underpay
+  s.dailyEvent = { ...D.DAILY_EVENTS.find(e => e.effect === 'vip_chocolate') };
+  const choc = R.item(s, 'Sô-cô-la Đặc Sản');
+  bot.inventory = [choc];
+  const r1 = E.act(s, 'lola', 'trade', { with: 'chen', give: { money: 250 }, want: { item: choc.id } }, t0 + 200);
+  assert.equal(r1.accepted, false, 'Master bot refuses $250 for $650 VIP Chocolate');
+  // Generalized refused key blocks $251 retry brute-force!
+  refused(() => E.act(s, 'lola', 'trade', { with: 'chen', give: { money: 251 }, want: { item: choc.id } }, t0 + 300), /đã từ chối/);
+
+  // Master bot >=14⭐ refuses garbage dumps completely
+  bot.likes = 15;
+  const r2 = E.act(s, 'lola', 'trade', { with: 'chen', give: { garbage: 1, money: 200 }, want: { nothing: true } }, t0 + 400);
+  assert.equal(r2.accepted, false, 'Master leader >=14⭐ refuses garbage dump');
+});
+
+test('P0-5 & P0-6 Fairness: Departed seat rejected by act(), bots do not steal Phase 3 before humans, multi-human 20⭐ tiebreak works', () => {
+  const t0 = 100_000;
+  const s = E.newGame(1003, ['lola', 'angus'], { nowMs: t0, events: false });
+  E.act(s, 'lola', 'move', { to: 'island' }, t0);
+  E.act(s, 'angus', 'move', { to: 'island' }, t0);
+
+  // Give bot chen ready 20⭐ winning dish BEFORE Phase 3
+  const chen = s.chefs.chen;
+  chen.likes = 19;
+  chen.garbage = 0;
+  const chenDish = R.dealRecipe(s, D.BASIC_RECIPES.find(r => r.id === 'rec_banhmi'));
+  chen.activeRecipes = [chenDish];
+  chen.inventory = [R.item(s, 'Bánh Mì Sài Gòn'), R.item(s, 'Rau Thơm & Dưa Leo')];
+
+  // Enter Phase 3 -> bot chen MUST NOT steal the win at t=0ms!
+  E.act(s, 'lola', 'done', {}, t0 + 100);
+  E.act(s, 'angus', 'done', {}, t0 + 200);
+  assert.equal(s.phase, 3);
+  assert.equal(s.over, false, 'bots wait for humans to cook in Phase 3');
+
+  // Both humans cook to >= 20⭐: lola hits 21⭐, angus hits 24⭐ -> angus wins fairly at endDay!
+  const lola = s.chefs.lola;
+  const angus = s.chefs.angus;
+  lola.likes = 18; lola.garbage = 0;
+  angus.likes = 19; angus.garbage = 0;
+  const lDish = R.dealRecipe(s, D.BASIC_RECIPES.find(r => r.id === 'rec_banhmi')); // +3 -> 21⭐
+  const aDish = R.dealRecipe(s, D.GOURMET_RECIPES.find(r => r.id === 'rec_bunbo')); // +6 -> 25⭐
+  lola.activeRecipes = [lDish];
+  lola.inventory = [R.item(s, 'Bánh Mì Sài Gòn'), R.item(s, 'Rau Thơm & Dưa Leo')];
+  angus.activeRecipes = [aDish];
+  angus.inventory = [R.item(s, 'Bánh Phở Tươi'), R.item(s, 'Bắp Bò Tươi'), R.item(s, 'Mắm Ruốc Huế')];
+
+  E.act(s, 'lola', 'cook', { recipeId: lDish.id }, t0 + 300);
+  assert.equal(s.over, false, 'waits for angus final cook');
+  E.act(s, 'angus', 'cook', { recipeId: aDish.id }, t0 + 400);
+  E.act(s, 'lola', 'end', {}, t0 + 500);
+  E.act(s, 'angus', 'end', {}, t0 + 600);
+  assert.equal(s.over, true);
+  assert.equal(s.winner, 'angus', 'higher star chef (25⭐ vs 21⭐) wins simultaneous Phase 3 fairly');
+
+  // P0-5: Non-human seat rejected by act()
+  const s2 = E.newGame(1004, ['lola', 'angus'], { nowMs: t0 });
+  refused(() => E.act(s2, 'chen', 'move', { to: 'fruit' }, t0 + 100), /bếp máy/);
+});
+
+test('P1 & P2 Engine Rules: Neutral auction baseCost, Watermelon wildcard, preferTofu, cleanCelebrity & pendingGarbage fixes, NaN nowMs safety', () => {
+  const t0 = 110_000;
+  const s = E.newGame(1005, ['chen', 'angus'], { nowMs: t0, events: false });
+  s.chefs.chen.money = 800;
+  s.chefs.angus.money = 800;
+  E.act(s, 'chen', 'move', { to: 'chop' }, t0);
+  E.act(s, 'angus', 'move', { to: 'chop' }, t0);
+
+  // Neutral auction baseCost: Chú Bảy (-$100 meat) initiating contested chop starts at neutral $200, NOT $100!
+  E.act(s, 'chen', 'buy', { market: 'chop', slotIndex: 0 }, t0 + 100);
+  assert.equal(s.auction.baseCost, 200, 'personal discount does not leak to rivals in auction');
+  assert.equal(s.auction.currentBid, 200);
+  E.act(s, 'angus', 'fold', {}, t0 + 200);
+
+  // Post-auction card cannot be snatched!
+  refused(() => E.act(s, 'angus', 'buy', { market: 'chop', slotIndex: 0, bribe: 50 }, t0 + 300), /chốt chủ/);
+
+  // NaN nowMs must NOT poison clock
+  E.syncClock(s, NaN);
+  assert.ok(Number.isFinite(s.phase2RemainingMs), 'phase2RemainingMs stays finite on NaN nowMs');
+
+  // Watermelon wildcard + preferTofu + cleanCelebrity + pendingGarbage milestone checks
+  E.act(s, 'chen', 'done', {}, t0 + 400);
+  E.act(s, 'angus', 'done', {}, t0 + 500);
+  const chen = s.chefs.chen;
+  chen.upgrades = [D.UPGRADES.find(u => u.id === 'upg_double_cooktop'), D.UPGRADES.find(u => u.id === 'upg_celebrity')];
+  chen.likes = 10;
+  chen.garbage = 2;
+  const d1 = R.dealRecipe(s, D.GOURMET_RECIPES.find(r => r.id === 'rec_comtam_suon')); // +5+1-2 = +4 -> 14⭐ (triggers 12⭐ clean_and_wild!)
+  const d2 = R.dealRecipe(s, D.BASIC_RECIPES.find(r => r.id === 'rec_banhmi')); // needs Rau Thơm -> uses Dưa Hấu Long An!
+  chen.activeRecipes = [d1, d2];
+  chen.inventory = [
+    R.item(s, 'Gạo Tấm Thơm'), R.item(s, 'Sườn Heo Cốt Lết'), R.item(s, 'Đậu Hũ Hoàng Gia'), R.item(s, 'Trứng Gà Ta'),
+    R.item(s, 'Bánh Mì Sài Gòn'), R.item(s, 'Dưa Hấu Long An'),
+  ];
+  // With preferTofu: uses Tofu instead of exact Sườn Heo -> -1 garbage!
+  const pv1 = R.previewCook(chen, d1, { preferTofu: true, state: s });
+  assert.equal(pv1.tofuUsed, 1, 'preferTofu uses Tofu for -1 garbage');
+  assert.equal(pv1.addedGarbage, 1);
+  E.act(s, 'chen', 'cook', { recipeId: d1.id, preferTofu: true }, t0 + 600);
+  // 12⭐ clean_and_wild MUST clear pendingGarbage too!
+  assert.equal(chen.garbage, 0);
+  assert.equal(chen.pendingGarbage, 0, 'clean_and_wild clears pendingGarbage too');
+  // Dish 2 uses Dưa Hấu Long An as substitute for Rau Thơm & Dưa Leo, AND cleanCelebrityBonus is consistent with garbageBeforeCook!
+  const pv2 = R.previewCook(chen, d2, { state: s });
+  assert.equal(pv2.garbagePenalty, 2);
+  assert.equal(pv2.cleanCelebrityBonus, 0, 'no contradictory +1 clean bonus while paying -2 garbage penalty');
+  assert.equal(R.canCook(chen, d2), true, 'Dưa Hấu Long An substitutes Rau Thơm & Dưa Leo');
+});
+
+test('Review Regressions: Human A 24⭐ + end beats Human B 20⭐; discounted chef cannot bypass contested auction', () => {
+  const t0 = 120_000;
+  // Regression 1: Human A hits 24⭐ and clicks end, then Human B cooks to 20⭐ -> Human A MUST win!
+  const s1 = E.newGame(2001, ['lola', 'angus'], { nowMs: t0, events: false });
+  E.act(s1, 'lola', 'move', { to: 'island' }, t0);
+  E.act(s1, 'angus', 'move', { to: 'island' }, t0);
+  E.act(s1, 'lola', 'done', {}, t0 + 100);
+  E.act(s1, 'angus', 'done', {}, t0 + 200);
+  const lola = s1.chefs.lola;
+  const angus = s1.chefs.angus;
+  lola.likes = 19;
+  const gA = R.dealRecipe(s1, D.GOURMET_RECIPES.find(r => r.id === 'rec_pho')); // +5 -> 24⭐
+  lola.activeRecipes = [gA, lola.activeRecipes[1]];
+  lola.inventory = [R.item(s1, 'Bánh Phở Tươi'), R.item(s1, 'Bắp Bò Tươi'), R.item(s1, 'Hồi Quế Thảo Mộc')];
+  E.act(s1, 'lola', 'cook', { recipeId: gA.id }, t0 + 300);
+  assert.equal(lola.likes, 24);
+  E.act(s1, 'lola', 'end', {}, t0 + 400);
+  assert.equal(s1.over, false, 'still waiting for angus to finish Phase 3');
+
+  angus.likes = 18;
+  const bB = R.dealRecipe(s1, D.BASIC_RECIPES.find(r => r.id === 'rec_banhmi')); // +2 -> 20⭐
+  angus.activeRecipes = [bB, angus.activeRecipes[1]];
+  angus.inventory = [R.item(s1, 'Bánh Mì Sài Gòn'), R.item(s1, 'Rau Thơm & Dưa Leo')];
+  E.act(s1, 'angus', 'cook', { recipeId: bB.id }, t0 + 500);
+  assert.equal(angus.likes, 20);
+  assert.equal(s1.over, false, '20⭐ cook must NOT short-circuit and steal win from 24⭐ player');
+  E.act(s1, 'angus', 'end', {}, t0 + 600);
+  assert.equal(s1.over, true);
+  assert.equal(s1.winner, 'lola', '24⭐ player wins over 20⭐ player');
+
+  // Regression 2: Discounted chef (Chú Bảy -$100 meat, $150 cash) at contested chop MUST NOT bypass auction!
+  const s2 = E.newGame(2002, ['chen', 'angus'], { nowMs: t0, events: false });
+  s2.chefs.chen.money = 150;
+  s2.chefs.angus.money = 800;
+  E.act(s2, 'chen', 'move', { to: 'chop' }, t0);
+  E.act(s2, 'angus', 'move', { to: 'chop' }, t0);
+  refused(() => E.act(s2, 'chen', 'buy', { market: 'chop', slotIndex: 0 }, t0 + 100), /tranh chấp.*\$200/);
+  assert.equal(s2.chefs.chen.money, 150, 'failed contested buy leaves money untouched');
+  assert.equal(s2.markets.chop.counter[0].claimedBy, null, 'contested card remains unclaimed');
 });

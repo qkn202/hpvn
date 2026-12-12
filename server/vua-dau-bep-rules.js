@@ -84,7 +84,7 @@ const tierFromLikes = likes => Math.max(0, Math.min(5, Math.floor(likes / 3)));
 function dailyIncome(chef) {
   let amt = D.BASE_DAILY_INCOME;
   if (hasUpgrade(chef, 'upg_marketing')) amt += 100;
-  if (hasUpgrade(chef, 'upg_celebrity')) amt += 150;
+  if (hasUpgrade(chef, 'upg_celebrity')) amt += 50;
   amt += (chef.milestoneIncomeBonus || 0);
   amt += dailyPerk(chef);
   return amt;
@@ -119,7 +119,7 @@ function cardCost(chef, card, shopKey, { fromShelf = false, state = null } = {})
   if (isRegularMarket(shopKey)) {
     if (chef.id === 'chen' && shopKey === 'chop') cost = Math.max(50, cost - 100);
     if (chef.id === 'tam' && shopKey === 'dairy') cost = Math.max(50, cost - 100);
-    if (chef.id === 'hai' && (shopKey === 'fruit' || shopKey === 'vegetable')) cost = Math.max(50, cost - 50);
+    if (chef.id === 'hai' && (shopKey === 'fruit' || shopKey === 'vegetable' || shopKey === 'carbs')) cost = Math.max(50, cost - 50);
     if (chef.id === 'lucrezia' && fromShelf) cost = Math.max(50, cost - 50);
   }
 
@@ -138,6 +138,22 @@ function cardCost(chef, card, shopKey, { fromShelf = false, state = null } = {})
   // Cô Ba's Surcharge chef power (only at regular markets, never at Island or Mystery Mart)
   if (marketSurchargeOwner(state, chef, shopKey)) {
     cost += 50;
+  }
+  return cost;
+}
+
+// Neutral market base cost for Live Bidding Wars (global Daily Event modifiers only, no personal discounts/surcharges!)
+function auctionBaseCost(card, shopKey, state = null) {
+  let cost = card.cost;
+  const ev = state?.dailyEvent;
+  if (ev) {
+    if (ev.effect === 'discount_green' && (shopKey === 'fruit' || shopKey === 'vegetable')) {
+      cost = Math.max(50, cost - 50);
+    } else if (ev.effect === 'discount_protein' && (shopKey === 'chop' || shopKey === 'dairy')) {
+      cost = Math.max(50, cost - 50);
+    } else if (ev.effect === 'storm_surcharge' && ev.targetMarket === shopKey) {
+      cost += 50;
+    }
   }
   return cost;
 }
@@ -210,7 +226,21 @@ function rollDailyEvent(s) {
     return null;
   }
   const prevId = s.dailyEvent?.id || null;
-  const pool = prevId ? D.DAILY_EVENTS.filter(e => e.id !== prevId) : D.DAILY_EVENTS;
+  let pool = prevId ? D.DAILY_EVENTS.filter(e => e.id !== prevId) : [...D.DAILY_EVENTS];
+  // Avoid dead no-op rolls on Day 1 when no chef has garbage or chocolate yet
+  if (s.day === 1) {
+    const chefs = Object.values(s.chefs || {});
+    const anyDirty2 = chefs.some(c => (c.garbage || 0) >= 2);
+    const anyDirty1 = chefs.some(c => (c.garbage || 0) >= 1);
+    const anyChoc = chefs.some(c => (c.inventory || []).some(i => i.type === 'chocolate'));
+    const filtered = pool.filter(e => {
+      if (e.effect === 'hygiene_inspect' && !anyDirty2) return false;
+      if (e.effect === 'free_disposal' && !anyDirty1) return false;
+      if (e.effect === 'vip_chocolate' && !anyChoc) return false;
+      return true;
+    });
+    if (filtered.length) pool = filtered;
+  }
   const tpl = pick(s, pool);
   const ev = { ...tpl };
   if (ev.effect === 'storm_surcharge') {
@@ -309,32 +339,52 @@ const isClosed = (s, key) => s.closed.some(c => c.market === key);
 const claimKey = (market, slotOrName) => `${market}|${slotOrName}`;
 const claimHolder = (s, claim) => Object.values(s.chefs).find(c => c.inventory.some(i => i.id === claim?.itemInstanceId)) || null;
 
-// Ingredient matching with authentic Tofu (substitutes Meat) & Alien Goo/Wild (substitutes any required)
-function missingFor(chef, recipe) {
+// Ingredient matching with authentic Tofu (substitutes Meat, optional preferTofu), Watermelon (Fresh Produce sub), & Wild
+const WATERMELON_NAME = 'dưa hấu long an';
+
+function missingFor(chef, recipe, { preferTofu = false } = {}) {
   const pool = (chef.inventory || []).map(i => ({
     id: i.id,
     name: (i.name || '').toLowerCase(),
     type: i.type,
     wild: i.type === 'wild',
     tofu: i.type === 'tofu',
+    watermelon: (i.name || '').toLowerCase() === WATERMELON_NAME,
   }));
   const missing = [];
   let tofuUsed = 0;
   for (const req of recipe.requires) {
     const reqLower = req.toLowerCase();
+    const reqTpl = ingredient(req);
+    // Optional tactical Tofu-first substitution for Meat (-1 garbage!)
+    if (preferTofu && reqTpl && reqTpl.type === 'meat') {
+      const tIdx = pool.findIndex(p => p.tofu);
+      if (tIdx !== -1) {
+        pool.splice(tIdx, 1);
+        tofuUsed++;
+        continue;
+      }
+    }
     // 1. Exact non-wild match first
-    let idx = pool.findIndex(p => !p.wild && p.name.includes(reqLower));
+    let idx = pool.findIndex(p => !p.wild && p.name === reqLower);
     if (idx !== -1) {
       pool.splice(idx, 1);
       continue;
     }
     // 2. Tofu substitutes any Chop Shop (meat) ingredient!
-    const reqTpl = ingredient(req);
     if (reqTpl && reqTpl.type === 'meat') {
       idx = pool.findIndex(p => p.tofu);
       if (idx !== -1) {
         pool.splice(idx, 1);
         tofuUsed++;
+        continue;
+      }
+    }
+    // 3. Dưa Hấu Long An (Fresh Produce wildcard) substitutes any Fruit or Veg ingredient!
+    if (reqTpl && (reqTpl.type === 'fruit' || reqTpl.type === 'veg')) {
+      idx = pool.findIndex(p => p.watermelon);
+      if (idx !== -1) {
+        pool.splice(idx, 1);
         continue;
       }
     }
@@ -362,15 +412,14 @@ function eligibleAddonFor(chef, recipe) {
 }
 
 // Preview exact Likes & Garbage outcome before cooking
-function previewCook(chef, recipe, { useAddon = false, state = null } = {}) {
+function previewCook(chef, recipe, { useAddon = false, preferTofu = false, state = null } = {}) {
   const rest = restaurantOf(chef);
-  const { tofuUsed } = missingFor(chef, recipe);
+  const { tofuUsed } = missingFor(chef, recipe, { preferTofu });
   const baseLikes = recipe.likes;
   const cuisineBonus = recipe.cuisine === rest.cuisine ? 1 : 0;
   const addonItem = useAddon ? eligibleAddonFor(chef, recipe) : null;
   const addonBonus = addonItem ? 1 : 0;
   const reviewBonus = chef.reviewBonusToday || 0;
-  const cleanCelebrityBonus = (hasUpgrade(chef, 'upg_celebrity') && (chef.garbage || 0) === 0) ? 1 : 0;
   const milestoneBonus = chef.milestoneCookBonus || 0;
   const eventBonus = (state?.dailyEvent?.effect === 'gourmet_festival' && recipe.isGourmet) ? 1 : 0;
   const cashBonus = (chef.id === 'sau' ? 50 : 0)
@@ -380,6 +429,8 @@ function previewCook(chef, recipe, { useAddon = false, state = null } = {}) {
   const effectiveGarbage = (chef.cookedToday || 0) > 0 && typeof chef.garbageBeforeCook === 'number'
     ? chef.garbageBeforeCook
     : (chef.garbage || 0);
+  // Consistent clean-kitchen check: uses the exact same effectiveGarbage as garbagePenalty!
+  const cleanCelebrityBonus = (hasUpgrade(chef, 'upg_celebrity') && effectiveGarbage === 0) ? 1 : 0;
 
   const grossLikes = baseLikes + cuisineBonus + addonBonus + reviewBonus + cleanCelebrityBonus + milestoneBonus + eventBonus;
   // Official Rulebook: a cooked recipe's popularity value cannot drop below 0!
@@ -437,17 +488,12 @@ function checkRestaurantMilestones(s, chef) {
         chef.actionCards.push(actionCard(s, pick(s, D.ACTION_CARDS).type));
       } else if (m.effect === 'card_and_clean') {
         chef.actionCards.push(actionCard(s, pick(s, D.ACTION_CARDS).type));
-        chef.garbage = Math.max(0, (chef.garbage || 0) - m.amount);
+        chef.garbage = 0;
+        chef.pendingGarbage = 0;
       } else if (m.effect === 'clean_all_cash') {
         chef.garbage = 0;
+        chef.pendingGarbage = 0;
         chef.money += m.amount;
-      } else if (m.effect === 'cook_bonus') {
-        chef.milestoneCookBonus = (chef.milestoneCookBonus || 0) + m.amount;
-      } else if (m.effect === 'pantry') {
-        chef.milestonePantryBonus = (chef.milestonePantryBonus || 0) + m.amount;
-      } else if (m.effect === 'income_and_clean') {
-        chef.milestoneIncomeBonus = (chef.milestoneIncomeBonus || 0) + m.amount;
-        chef.garbage = Math.max(0, (chef.garbage || 0) - 1);
       } else if (m.effect === 'wild') {
         addWild(s, chef);
       } else if (m.effect === 'discount') {
@@ -463,14 +509,12 @@ function checkRestaurantMilestones(s, chef) {
       } else if (m.effect === 'cash_and_clean') {
         chef.money += m.amount;
         chef.garbage = Math.max(0, (chef.garbage || 0) - 1);
-      } else if (m.effect === 'pantry_and_card') {
-        chef.milestonePantryBonus = (chef.milestonePantryBonus || 0) + m.amount;
-        chef.actionCards.push(actionCard(s, pick(s, D.ACTION_CARDS).type));
       } else if (m.effect === 'pantry_and_cash') {
         chef.milestonePantryBonus = (chef.milestonePantryBonus || 0) + 1;
         chef.money += m.amount;
       } else if (m.effect === 'clean_and_wild') {
         chef.garbage = 0;
+        chef.pendingGarbage = 0;
         addWild(s, chef);
       }
       if (pt >= 7 && chef.level < 2) chef.level = 2;
@@ -502,17 +546,26 @@ function cook(s, chef, recipe, opts = {}) {
   }
 
   const useAddon = opts.useAddon === true;
-  const breakdown = previewCook(chef, recipe, { useAddon, state: s });
+  const preferTofu = opts.preferTofu === true;
+  const deferWin = opts.deferWin === true;
+  const breakdown = previewCook(chef, recipe, { useAddon, preferTofu, state: s });
 
-  // Consume required ingredients (exact → Tofu for meat → Wild)
+  // Consume required ingredients (optional Tofu-first → exact → Tofu for meat → Watermelon for fruit/veg → Wild)
   for (const req of recipe.requires) {
     const reqLower = req.toLowerCase();
-    let idx = chef.inventory.findIndex(i => i.type !== 'wild' && i.name.toLowerCase().includes(reqLower));
+    const reqTpl = ingredient(req);
+    let idx = -1;
+    if (preferTofu && reqTpl && reqTpl.type === 'meat') {
+      idx = chef.inventory.findIndex(i => i.type === 'tofu');
+    }
     if (idx === -1) {
-      const reqTpl = ingredient(req);
-      if (reqTpl && reqTpl.type === 'meat') {
-        idx = chef.inventory.findIndex(i => i.type === 'tofu');
-      }
+      idx = chef.inventory.findIndex(i => i.type !== 'wild' && (i.name || '').toLowerCase() === reqLower);
+    }
+    if (idx === -1 && reqTpl && reqTpl.type === 'meat') {
+      idx = chef.inventory.findIndex(i => i.type === 'tofu');
+    }
+    if (idx === -1 && reqTpl && (reqTpl.type === 'fruit' || reqTpl.type === 'veg')) {
+      idx = chef.inventory.findIndex(i => (i.name || '').toLowerCase() === WATERMELON_NAME);
     }
     if (idx === -1) idx = chef.inventory.findIndex(i => i.type === 'wild');
     const [used] = chef.inventory.splice(idx, 1);
@@ -570,10 +623,14 @@ function cook(s, chef, recipe, opts = {}) {
   trackPeakMoney(chef);
 
   if (chef.likes >= D.WIN_LIKES && !s.over) {
-    s.over = true;
-    s.winner = chef.id;
-    recordDaySnapshot(s);
-    say(s, `🏆 ${chefName(chef.id)} (${restaurantOf(chef).name}) đạt ${chef.likes} ⭐ và CHIẾN THẮNG NGAY LẬP TỨC! 🎉`);
+    if (deferWin) {
+      say(s, `🏁 ${chefName(chef.id)} chạm mốc ${chef.likes} ⭐! Chờ các bếp khác hoàn tất lượt nấu cuối để phân định ngôi Vua!`);
+    } else {
+      s.over = true;
+      s.winner = chef.id;
+      recordDaySnapshot(s);
+      say(s, `🏆 ${chefName(chef.id)} (${restaurantOf(chef).name}) đạt ${chef.likes} ⭐ và CHIẾN THẮNG NGAY LẬP TỨC! 🎉`);
+    }
   }
   return breakdown.netLikes;
 }
@@ -581,7 +638,7 @@ function cook(s, chef, recipe, opts = {}) {
 module.exports = {
   GameError, fail, rand, pick, shuffle, newId, chefName, marketName, restaurantOf, say,
   ingredient, item, dealRecipe, actionCard, order, round, hasUpgrade, capacity, buyLimit, cookLimit,
-  tierFromLikes, dailyIncome, dailyPerk, isRegularMarket, marketSurchargeOwner, cardCost,
+  tierFromLikes, dailyIncome, dailyPerk, isRegularMarket, marketSurchargeOwner, cardCost, auctionBaseCost,
   garbageDisposalCost, chocolateSellValue, actionCardCost,
   ensureStats, trackPeakMoney, syncAllPeakMoney, recordDaySnapshot, rollDailyEvent,
   buildMarketDecks, refillMarketCounters, isClosed, claimKey, claimHolder,

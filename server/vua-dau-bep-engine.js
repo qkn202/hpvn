@@ -18,13 +18,25 @@ const { fail } = R;
 
 const PHASE2_DURATION_MS = 60_000;
 const AUCTION_GAVEL_MS = 10_000;
+const AUCTION_FAST_GAVEL_MS = 5_000;
+const MAX_AUCTION_DURATION_MS = 45_000;
+const MAX_AUCTION_RAISES = 8;
 const BOT_SHOP_DELAY_MS = 8_000; // Bots shop ~8s into Phase 2 (matches Solo!)
 const ACTION_PAUSE_MS = 3_000;   // Brief tactical pause when an Action Card is played
+const OFFER_COOLDOWN_MS = 2_000;
+const MOVE_COOLDOWN_MS = 800;
+
+const safeNow = (nowMs, fallback) => (Number.isFinite(nowMs) ? nowMs : (Number.isFinite(fallback) ? fallback : Date.now()));
 
 function newGame(seed, humans = ['lola', 'angus'], options = {}) {
-  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const nowMs = safeNow(options.nowMs);
   const difficulty = D.AI_DIFFICULTIES.includes(options?.difficulty) ? options.difficulty : 'normal';
   const eventsEnabled = options?.events !== false;
+  // Validate & deduplicate seated human chef IDs
+  const cleanHumans = [];
+  for (const id of (Array.isArray(humans) ? humans : ['lola', 'angus'])) {
+    if (typeof id === 'string' && D.CHEFS[id] && !cleanHumans.includes(id)) cleanHumans.push(id);
+  }
   const s = {
     v: 3,
     mode: 'realtime',
@@ -39,8 +51,10 @@ function newGame(seed, humans = ['lola', 'angus'], options = {}) {
     dailyEvent: null,
     emotes: [],
     emoteCooldowns: {},
+    offerCooldowns: {},
+    moveCooldowns: {},
     dayHistory: [],
-    humans: [...humans],
+    humans: cleanHumans,
     chefs: {},
     markets: {},
     claims: {},
@@ -64,7 +78,7 @@ function newGame(seed, humans = ['lola', 'angus'], options = {}) {
   };
   s.markets = R.buildMarketDecks(s);
 
-  const seated = [...humans];
+  const seated = [...cleanHumans];
   for (const id of D.SEAT_PICK) if (seated.length < D.MIN_CHEFS && !seated.includes(id)) seated.push(id);
   const basics = R.shuffle(s, D.BASIC_RECIPES);
   const gourmets = R.shuffle(s, D.GOURMET_RECIPES);
@@ -77,7 +91,7 @@ function newGame(seed, humans = ['lola', 'angus'], options = {}) {
     const gourmet = R.dealRecipe(s, gourmets[i % gourmets.length]);
     const first = basic.requires[0];
     const starters = [first, gourmet.requires.find(name => name !== first) || gourmet.requires[0]];
-    if (id === 'lucrezia') starters.push('Rau Thơm & Dưa Leo');
+    if (id === 'lucrezia') starters.push('Dưa Hấu Long An');
     const restId = D.RESTAURANTS[customRests[id]] ? customRests[id] : D.CHEFS[id].defaultRestaurant;
     s.chefs[id] = {
       id,
@@ -202,7 +216,12 @@ function finalizeAuction(s, nowMs) {
   const slot = s.markets?.[auc.market]?.counter?.[auc.slotIndex];
   if (!winner || !slot || !slot.card || slot.claimedBy) return;
 
-  const cost = Math.min(winner.money, auc.currentBid);
+  // Strict escrow check: never award an item for $0 if winner somehow lacks funds!
+  if (winner.money < auc.currentBid) {
+    R.say(s, `🔨 Phiên đấu giá ${slot.card.emoji} ${slot.card.name} hủy do ${R.chefName(winner.id)} không còn đủ $${auc.currentBid}.`);
+    return;
+  }
+  const cost = auc.currentBid;
   if (winner.inventory.length >= R.capacity(winner)) {
     R.say(s, `🔨 Phiên đấu giá ${slot.card.emoji} ${slot.card.name} hủy do kho ${R.chefName(winner.id)} đã đầy.`);
     return;
@@ -215,7 +234,7 @@ function finalizeAuction(s, nowMs) {
   }
   const bought = { id: R.newId(s, 'ing'), ...slot.card, cost };
   winner.inventory.push(bought);
-  const claim = { id: winner.id, itemInstanceId: bought.id, baseCost: cost, bribeCost: 50, left: 1 };
+  const claim = { id: winner.id, itemInstanceId: bought.id, baseCost: cost, bribeCost: 50, fromAuction: true, left: 1 };
   slot.claimedBy = claim;
   s.claims[R.claimKey(auc.market, auc.slotIndex)] = claim;
   winner.boughtCountToday += 1;
@@ -243,17 +262,19 @@ function enterPhase3(s, nowMs) {
   s.phase2RemainingMs = 0;
   R.say(s, `🍳 HẾT GIỜ MUA SẮM — Bắt đầu Giai đoạn 3: Nấu Món & Tính Điểm (Cook & Counter)!`);
 
-  // Bots cook immediately at start of Phase 3 in shuffled fair order (stopping immediately on 20⭐!)
-  for (const id of R.shuffle(s, R.order(s))) {
-    if (s.over) break;
-    if (!s.humans.includes(id)) botCookAll(s, s.chefs[id]);
-  }
+  // Fair Phase 3: humans cook first! Bots cook at endDay() (or immediately only when 0 humans remain).
   if (!s.over && s.humans.length === 0) {
     endDay(s, nowMs);
   }
 }
 
 function endDay(s, nowMs) {
+  // Bots cook simultaneously in shuffled order with deferred tiebreak so all chefs compete fairly!
+  for (const id of R.shuffle(s, R.order(s))) {
+    if (!s.humans.includes(id) && (s.chefs[id].cookedToday || 0) === 0) {
+      botCookAll(s, s.chefs[id], { deferWin: true });
+    }
+  }
   const chefs = Object.values(s.chefs);
   for (const chef of chefs) R.flushPendingGarbage(chef);
   R.syncAllPeakMoney(s);
@@ -299,12 +320,14 @@ function endDay(s, nowMs) {
 
 // Advance real-time 60s sand timer, brief action pause, live auction gavel, and delayed bot shopping!
 function syncClock(s, nowMs = Date.now()) {
+  const now = safeNow(nowMs, s.phase2LastTickAt);
   if (s.over || s.phase !== 2) return;
 
-  // 1. Check live auction gavel timeout
+  // 1. Check live auction gavel timeout OR absolute max auction duration cap (anti-stall)
   if (s.auction) {
-    if (nowMs >= s.auction.expiresAt) {
-      finalizeAuction(s, nowMs);
+    const hardEnd = (s.auction.startedAt || now) + MAX_AUCTION_DURATION_MS;
+    if (now >= s.auction.expiresAt || now >= hardEnd) {
+      finalizeAuction(s, now);
     } else {
       return; // 60s timer remains paused during live auction!
     }
@@ -312,10 +335,10 @@ function syncClock(s, nowMs = Date.now()) {
 
   // 2. Check brief Action Card tactical pause
   if (s.timerPaused && s.pauseReason === 'action') {
-    if (nowMs >= (s.pauseUntilMs || 0)) {
+    if (now >= (s.pauseUntilMs || 0)) {
       s.timerPaused = false;
       s.pauseReason = null;
-      s.phase2LastTickAt = nowMs;
+      s.phase2LastTickAt = now;
     } else {
       return;
     }
@@ -323,9 +346,10 @@ function syncClock(s, nowMs = Date.now()) {
 
   // 3. Drain 60-second real-time Sand Timer
   if (!s.timerPaused) {
-    const dt = Math.max(0, nowMs - (s.phase2LastTickAt || nowMs));
-    s.phase2RemainingMs = Math.max(0, s.phase2RemainingMs - dt);
-    s.phase2LastTickAt = nowMs;
+    const last = Number.isFinite(s.phase2LastTickAt) ? s.phase2LastTickAt : now;
+    const dt = Math.max(0, now - last);
+    s.phase2RemainingMs = Math.max(0, (Number.isFinite(s.phase2RemainingMs) ? s.phase2RemainingMs : 0) - dt);
+    s.phase2LastTickAt = now;
   }
 
   // 4. Trigger bots' Phase 2 shopping ~8s into Phase 2
@@ -336,7 +360,7 @@ function syncClock(s, nowMs = Date.now()) {
 
   // 5. Auto-transition to Phase 3 when 60s runs out!
   if (s.phase2RemainingMs <= 0) {
-    enterPhase3(s, nowMs);
+    enterPhase3(s, now);
   }
 }
 
@@ -382,13 +406,35 @@ function serializePart(part) {
   return out;
 }
 
-function swap(a, b, give, want) {
+function clearClaimsForItem(s, itemId) {
+  if (!s || !itemId) return;
+  for (const [k, cl] of Object.entries(s.claims || {})) {
+    if (cl && cl.itemInstanceId === itemId) {
+      cl.tradedOrTrashed = true;
+      delete s.claims[k];
+    }
+  }
+  for (const key of D.MARKET_KEYS) {
+    for (const sl of (s.markets?.[key]?.counter || [])) {
+      if (sl?.claimedBy?.itemInstanceId === itemId) {
+        sl.claimedBy = { ...sl.claimedBy, itemInstanceId: null, locked: true };
+      }
+    }
+  }
+}
+
+function swap(s, a, b, give, want) {
   const net = (want.item ? 1 : 0) - (give.item ? 1 : 0);
   if (net > 0 && a.inventory.length + net > R.capacity(a)) fail(`Kho của ${R.chefName(a.id)} đã đầy.`);
   if (net < 0 && b.inventory.length - net > R.capacity(b)) fail(`Kho của ${R.chefName(b.id)} đã đầy.`);
   const move = (from, to, part) => {
     if (part.money) { from.money -= part.money; to.money += part.money; }
-    if (part.item) { from.inventory.splice(from.inventory.indexOf(part.item), 1); to.inventory.push(part.item); }
+    if (part.item) {
+      from.inventory.splice(from.inventory.indexOf(part.item), 1);
+      to.inventory.push(part.item);
+      // Clear market counter claim when traded so a 3rd party cannot yank bartered items!
+      clearClaimsForItem(s, part.item.id);
+    }
     if (part.garbage) {
       from.garbage = Math.max(0, (from.garbage || 0) - part.garbage);
       to.garbage = (to.garbage || 0) + part.garbage;
@@ -426,10 +472,14 @@ function maybeRunBotAuctionBids(s, nowMs) {
     for (const botId of activeBots) {
       const bot = s.chefs[botId];
       const raise = botAuctionResponse(s, bot, auc);
-      if (raise > 0 && bot.money >= auc.currentBid + raise) {
+      if (raise > 0 && bot.money >= auc.currentBid + raise && (auc.raiseCount || 0) < MAX_AUCTION_RAISES) {
         auc.currentBid += raise;
         auc.leader = botId;
-        auc.expiresAt = nowMs + AUCTION_GAVEL_MS;
+        auc.raiseCount = (auc.raiseCount || 0) + 1;
+        auc.bidHistory = auc.bidHistory || [];
+        auc.bidHistory.push({ chefId: botId, bid: auc.currentBid });
+        const gavelMs = auc.raiseCount >= 3 ? AUCTION_FAST_GAVEL_MS : AUCTION_GAVEL_MS;
+        auc.expiresAt = Math.min(nowMs + gavelMs, (auc.startedAt || nowMs) + MAX_AUCTION_DURATION_MS);
         R.say(s, `🔨 ${R.chefName(botId)} nâng giá đấu ${auc.card.emoji} ${auc.card.name} lên $${auc.currentBid}!`);
         anyoneRaised = true;
       } else {
@@ -455,6 +505,14 @@ const OPS = {
     needPhase(s, 1);
     if (to !== 'island' && !D.MARKET_KEYS.includes(to)) fail('Quầy chợ không hợp lệ.');
     if (s.bans.some(b => b.chef === chef.id && b.market === to)) fail('Bạn đang bị cấm vào quầy chợ này.');
+    // Anti-spam: no-op if locking identical market; light rate limit on rapid switching
+    if (s.dials[chef.id] === to) return { unchanged: true };
+    s.moveCooldowns = s.moveCooldowns || {};
+    const lastMoveAt = s.moveCooldowns[chef.id];
+    if (s.dials[chef.id] && typeof lastMoveAt === 'number' && nowMs - lastMoveAt < MOVE_COOLDOWN_MS) {
+      fail('Đợi một nhịp trước khi đổi quầy chợ!');
+    }
+    s.moveCooldowns[chef.id] = nowMs;
     s.dials[chef.id] = to;
     const allLocked = s.humans.every(id => !!s.dials[id]);
     if (allLocked) {
@@ -481,8 +539,10 @@ const OPS = {
     const template = slot.card;
     const claim = slot.claimedBy || s.claims[R.claimKey(market, slot.slotIdx)];
 
-    // Already bought by someone else earlier in this Phase 2 -> allow direct outbid if passed bribe
+    // Already bought by someone else earlier in this Phase 2 -> allow outbid ONLY if local & not locked/auctioned!
     if (claim) {
+      if (claim.fromAuction || claim.locked) fail(`${template.name} đã chốt chủ sau đấu giá/trao đổi, không thể tranh lại.`);
+      if (remote) fail('Giao Hàng Siêu Tốc không thể tranh thẻ đã có chủ.');
       const holder = R.claimHolder(s, claim);
       if (!holder) fail(`${template.name} đã bán hết hôm nay.`);
       if (holder === chef) fail(`Bạn đã mua ${template.name} rồi.`);
@@ -494,10 +554,10 @@ const OPS = {
       holder.money += total;
       R.trackPeakMoney(holder);
       chef.inventory.push(taken);
-      const updatedClaim = { ...claim, id: chef.id, baseCost: total, left: 1 };
+      const updatedClaim = { ...claim, id: chef.id, baseCost: total, fromAuction: true, left: 1 };
       slot.claimedBy = updatedClaim;
       s.claims[R.claimKey(market, slot.slotIdx)] = updatedClaim;
-      if (remote) chef.deliveryUsedToday = true; else chef.boughtCountToday += 1;
+      chef.boughtCountToday += 1;
       R.ensureStats(chef).auctionsWon += 1;
       R.say(s, `💥 ${R.chefName(chef.id)} trả $${total} (+$${bribe}) giành ${template.emoji} ${template.name} từ ${R.chefName(holder.id)}!`);
       return;
@@ -507,12 +567,14 @@ const OPS = {
     if (chef.money < cost) fail(`Thẻ giá $${cost}, bạn chỉ có $${chef.money}.`);
 
     // CHECK FOR LIVE REAL-TIME BIDDING WAR!
-    // Contested if another chef is standing on the SAME market (human who can afford cost+50, OR bot who wants it & can afford cost+50)!
+    // Neutral auction floor (global event price only — prevents personal discount leaks like Chú Bảy -$100!)
+    const neutralBase = R.auctionBaseCost(template, market, s);
+    const startBid = Math.max(cost, neutralBase);
     if (!remote) {
       const rivalsAtMarket = Object.values(s.chefs).filter(other => {
         if (other === chef || other.currentLocation !== market) return false;
         if (other.inventory.length >= R.capacity(other)) return false;
-        if (other.money < cost + 50) return false;
+        if (other.money < startBid + 50) return false;
         if (s.humans.includes(other.id)) return true; // Any human rival at the same market gets to bid or fold!
         if (s.difficulty === 'easy') {
           return R.needs(other).includes(template.name) || ['wild', 'tofu'].includes(template.type);
@@ -520,6 +582,9 @@ const OPS = {
         return R.needs(other).includes(template.name) || ['wild', 'tofu', 'chocolate'].includes(template.type);
       });
       if (rivalsAtMarket.length > 0) {
+        if (chef.money < startBid) {
+          fail(`Quầy đang tranh chấp! Cần tối thiểu $${startBid} để mở Đấu Giá (không áp dụng giảm giá cá nhân khi tranh mua).`);
+        }
         s.timerPaused = true;
         s.pauseReason = 'auction';
         s.auction = {
@@ -527,14 +592,17 @@ const OPS = {
           market,
           slotIndex: slot.slotIdx,
           card: { ...template },
-          baseCost: cost,
-          currentBid: cost,
+          baseCost: neutralBase,
+          currentBid: startBid,
           leader: chef.id,
           bidders: [chef.id, ...rivalsAtMarket.map(r => r.id)],
           folded: [],
+          bidHistory: [{ chefId: chef.id, bid: startBid }],
+          raiseCount: 0,
+          startedAt: nowMs,
           expiresAt: nowMs + AUCTION_GAVEL_MS,
         };
-        R.say(s, `🔨 ĐẤU GIÁ TRANH MUA! ${R.chefName(chef.id)} đặt $${cost} cho ${template.emoji} ${template.name} tại ${R.marketName(market)} — đồng hồ 60s TẠM DỪNG!`);
+        R.say(s, `🔨 ĐẤU GIÁ TRANH MUA! ${R.chefName(chef.id)} đặt $${startBid} cho ${template.emoji} ${template.name} tại ${R.marketName(market)} — đồng hồ 60s TẠM DỪNG!`);
         maybeRunBotAuctionBids(s, nowMs);
         return { auction: s.auction };
       }
@@ -565,32 +633,36 @@ const OPS = {
     if (auc.folded.includes(chef.id)) fail('Bạn đã rút khỏi phiên đấu giá này.');
     if (auc.leader === chef.id) fail('Bạn đang là người dẫn đầu giá cao nhất rồi!');
     if (raise !== 50 && raise !== 100) fail('Chọn mức nâng giá +$50 hoặc +$100.');
+    if ((auc.raiseCount || 0) >= MAX_AUCTION_RAISES) fail('Phiên đấu giá đã chạm giới hạn số lần nâng giá!');
     const nextPrice = auc.currentBid + raise;
     if (chef.money < nextPrice) fail(`Bạn cần $${nextPrice} để nâng giá.`);
     auc.currentBid = nextPrice;
     auc.leader = chef.id;
-    auc.expiresAt = nowMs + AUCTION_GAVEL_MS;
+    auc.raiseCount = (auc.raiseCount || 0) + 1;
+    auc.bidHistory = auc.bidHistory || [];
+    auc.bidHistory.push({ chefId: chef.id, bid: nextPrice });
+    const gavelMs = auc.raiseCount >= 3 ? AUCTION_FAST_GAVEL_MS : AUCTION_GAVEL_MS;
+    auc.expiresAt = Math.min(nowMs + gavelMs, (auc.startedAt || nowMs) + MAX_AUCTION_DURATION_MS);
     R.say(s, `🔥 ${R.chefName(chef.id)} nâng giá đấu ${auc.card.emoji} ${auc.card.name} lên $${nextPrice}!`);
     maybeRunBotAuctionBids(s, nowMs);
   },
 
-  // Live Bidding War: Fold / Withdraw
+  // Live Bidding War: Fold / Withdraw (leader CANNOT fold — prevents force-buy griefing!)
   fold(s, chef, _, nowMs) {
     needPhase(s, 2);
     const auc = s.auction;
     if (!auc) fail('Hiện không có phiên đấu giá nào.');
     if (!auc.bidders.includes(chef.id) || auc.folded.includes(chef.id)) return;
+    if (auc.leader === chef.id) fail('Bạn đang là người dẫn đầu giá cao nhất, không thể bỏ cuộc!');
     auc.folded.push(chef.id);
     R.say(s, `🏳️ ${R.chefName(chef.id)} bỏ cuộc trong phiên đấu giá ${auc.card.name}.`);
-    // If leader folded somehow, hand leadership to next remaining bidder
     const remaining = auc.bidders.filter(id => !auc.folded.includes(id));
-    if (auc.leader === chef.id && remaining.length > 0) auc.leader = remaining[0];
     if (remaining.length <= 1) {
       finalizeAuction(s, nowMs);
     }
   },
 
-  // Blind Shelf Draw (never contested!)
+  // Blind Shelf Draw (never contested; recycles dumpster mid-day if shelf is depleted!)
   buyShelf(s, chef, { market }) {
     needPhase(s, 2);
     if (s.auction) fail('Đang tạm dừng vì Đấu Giá Tranh Mua!');
@@ -601,7 +673,23 @@ const OPS = {
     if (R.isClosed(s, targetMarket)) fail('Quầy này đang bị Cục VSATTP phong tỏa.');
     if (chef.inventory.length >= R.capacity(chef)) fail(`Kho đã đầy (${R.capacity(chef)} món).`);
     const m = s.markets[targetMarket];
-    if (!m || !m.shelf.length) fail('Kệ úp của chợ này đã hết thẻ, chờ cuối ngày nhập hàng!');
+    if (!m) fail('Quầy chợ không tồn tại.');
+    if (!m.shelf.length) {
+      // Recycle matching market cards from Discard Tray mid-day before failing
+      const recycled = [];
+      const remain = [];
+      for (const d of (s.dumpster || [])) {
+        const tpl = R.ingredient(d.name);
+        if (tpl && tpl.market === targetMarket) recycled.push(tpl);
+        else remain.push(d);
+      }
+      if (recycled.length) {
+        s.dumpster = remain;
+        m.shelf = R.shuffle(s, recycled);
+      } else {
+        fail('Kệ úp của chợ này đã hết thẻ, chờ cuối ngày nhập hàng!');
+      }
+    }
 
     const cost = R.cardCost(chef, { cost: D.MARKETS[targetMarket].cost }, targetMarket, { fromShelf: true, state: s });
     if (chef.money < cost) fail(`Mua úp từ Kệ giá $${cost}, bạn chỉ có $${chef.money}.`);
@@ -646,7 +734,8 @@ const OPS = {
     needPhase(s, 2); needIsland(chef);
     if (s.auction) fail('Đang tạm dừng vì Đấu Giá!');
     if ((chef.garbage || 0) <= 0) fail('Bếp của bạn đang sạch, không có rác!');
-    const qty = count === 'all' ? chef.garbage : (Number.isSafeInteger(count) ? count : 1);
+    if (count !== 'all' && (!Number.isSafeInteger(count) || count <= 0)) fail('Số túi rác không hợp lệ.');
+    const qty = count === 'all' ? chef.garbage : count;
     if (qty <= 0 || qty > chef.garbage) fail('Số túi rác không hợp lệ.');
     const unitCost = R.garbageDisposalCost(s);
     const total = qty * unitCost;
@@ -676,13 +765,17 @@ const OPS = {
     return { earned };
   },
 
-  dumpster(s, chef, { index }) {
+  dumpster(s, chef, { index, expectedName }) {
     needPhase(s, 2); needIsland(chef);
     if (s.auction) fail('Đang tạm dừng vì Đấu Giá!');
     if (chef.dumpsterDay === s.day) fail('Hôm nay bạn đã nhặt Khay Bỏ rồi (1 món/ngày).');
-    if (!Number.isSafeInteger(index) || !s.dumpster[index]) fail('Món này không còn ở Khay Bỏ.');
+    let targetIdx = Number.isSafeInteger(index) ? index : -1;
+    if (typeof expectedName === 'string' && (!s.dumpster[targetIdx] || s.dumpster[targetIdx].name !== expectedName)) {
+      targetIdx = s.dumpster.findIndex(d => d && d.name === expectedName);
+    }
+    if (targetIdx < 0 || !s.dumpster[targetIdx]) fail('Món này không còn ở Khay Bỏ.');
     if (chef.inventory.length >= R.capacity(chef)) fail('Kho đã đầy.');
-    const [dug] = s.dumpster.splice(index, 1);
+    const [dug] = s.dumpster.splice(targetIdx, 1);
     chef.inventory.push({ id: R.newId(s, 'ing'), ...dug });
     chef.dumpsterDay = s.day;
     R.say(s, `♻️ ${R.chefName(chef.id)} nhặt được ${dug.emoji} ${dug.name} ($0) từ Khay Bỏ.`);
@@ -691,6 +784,7 @@ const OPS = {
   // Real-time Wok Away (Angus Khan): kicks a rival on the SAME regular market to another open market IMMEDIATELY!
   chefPower(s, chef, { target }) {
     needPhase(s, 2);
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     if (chef.id !== 'angus') fail('Kỹ năng đầu bếp của bạn là tự động.');
     if (chef.chefPowerDay === s.day) fail('Hôm nay bạn đã dùng Đuổi Chợ (Wok Away) rồi.');
     if (!R.isRegularMarket(chef.currentLocation)) fail('Luật gốc: Kỹ năng Đầu Bếp không tác dụng tại Chợ Bến Thành hoặc Phố Gia Vị!');
@@ -704,12 +798,16 @@ const OPS = {
   },
 
   trash(s, chef, { itemId }) {
+    needPhase(s, 2, 3);
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     const thrown = R.trashItem(s, chef, itemId);
+    clearClaimsForItem(s, thrown.id);
     R.say(s, `♻️ ${R.chefName(chef.id)} bỏ ${thrown.emoji} ${thrown.name} ra Khay Bỏ.`);
   },
 
   // Real-Time Action Card (Strictly 1/day + brief tactical timer pause!)
   play(s, chef, { cardId, target }, nowMs) {
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     const card = chef.actionCards.find(c => c.id === cardId);
     if (!card) fail('Bạn không có thẻ này.');
     if (chef.cardDay === s.day) fail('Luật Rival Restaurants: Mỗi ngày chỉ dùng tối đa 1 Thẻ Hành Động!');
@@ -719,16 +817,20 @@ const OPS = {
 
     if (card.type === 'steal_money' || card.type === 'steal_item' || card.type === 'dump_garbage') {
       const victim = otherChef(s, chef, target);
+      // Validate preconditions BEFORE rolling Bouncer RNG so invalid actions never burn card/RNG!
+      if (card.type === 'steal_item') {
+        if (!victim.inventory.length) fail('Kho của đối thủ đang trống.');
+        if (chef.inventory.length >= R.capacity(chef)) fail('Kho của bạn đã đầy.');
+      }
       const defended = R.hasUpgrade(victim, 'upg_bouncer') && R.rand(s) < 0.5;
       if (defended) {
         text = `định phá hoại ${R.chefName(victim.id)} nhưng bị Bảo Vệ Quán 24/7 chặn đứng (50%)!`;
       } else if (card.type === 'steal_money') {
-        const amount = Math.min(100, victim.money); victim.money -= amount; chef.money += amount;
+        const amount = Math.min(150, victim.money); victim.money -= amount; chef.money += amount;
         text = `cướp $${amount} của ${R.chefName(victim.id)}`;
       } else if (card.type === 'steal_item') {
-        if (!victim.inventory.length) fail('Kho của đối thủ đang trống.');
-        if (chef.inventory.length >= R.capacity(chef)) fail('Kho của bạn đã đầy.');
         const [taken] = victim.inventory.splice(Math.floor(R.rand(s) * victim.inventory.length), 1);
+        clearClaimsForItem(s, taken.id);
         chef.inventory.push(taken);
         text = `bốc trộm ${taken.emoji} ${taken.name} của ${R.chefName(victim.id)}`;
       } else {
@@ -754,10 +856,12 @@ const OPS = {
       chef.reviewBonusToday = (chef.reviewBonusToday || 0) + 2;
       text = 'dùng Đánh Giá 5 Sao (+2⭐ cho món nấu tiếp theo hôm nay)';
     } else if (card.type === 'lucky_money') {
-      chef.money += 200;
-      text = 'nhận Lì Xì Bếp Trưởng +$200';
-    } else {
+      chef.money += 300;
+      text = 'nhận Lì Xì Bếp Trưởng +$300';
+    } else if (card.type === 'wild_substitute') {
       text = `dùng Ảo Thuật Ẩm Thực (${R.addWild(s, chef)})`;
+    } else {
+      fail('Loại thẻ hành động không hợp lệ.');
     }
 
     chef.actionCards = chef.actionCards.filter(c => c !== card);
@@ -770,32 +874,46 @@ const OPS = {
     R.say(s, `🃏 ${name} ${text} (tạm dừng đồng hồ 3s).`);
   },
 
-  // Live Barter with Bot (instant!)
+  // Live Barter with Bot (instant! Blocked during live auction & hardened against cash drains)
   trade(s, chef, { with: id, give, want }) {
     needPhase(s, 2);
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     const bot = otherChef(s, chef, id);
     if (s.humans.includes(bot.id)) fail('Với người chơi, hãy gửi lời đề nghị đổi đồ trực tiếp.');
     const mine = tradePart(chef, give, false);
     const theirs = tradePart(bot, want, !!mine.garbage);
-    const key = [s.day, chef.id, bot.id, JSON.stringify(serializePart(mine)), JSON.stringify(serializePart(theirs))].join('|');
+    if (mine.money && theirs.money) fail('Không thể đổi tiền lấy tiền.');
+    const key = [
+      s.day, chef.id, bot.id,
+      mine.garbage ? 'garb' : (mine.item ? mine.item.name : 'cash'),
+      theirs.nothing ? 'nothing' : (theirs.item ? theirs.item.name : (theirs.garbage ? 'garb' : 'cash')),
+    ].join('|');
     if (s.refused.includes(key)) fail(`${R.chefName(bot.id)} đã từ chối kèo này hôm nay.`);
     if (!acceptsTrade(s, bot, mine, theirs)) {
       s.refused.push(key);
       R.say(s, `❌ ${R.chefName(bot.id)} từ chối đổi ${partLabel(theirs)} lấy ${partLabel(mine)}.`);
       return { accepted: false };
     }
-    swap(chef, bot, mine, theirs);
+    swap(s, chef, bot, mine, theirs);
     R.say(s, `🤝 ${R.chefName(chef.id)} đổi ${partLabel(mine)} lấy ${partLabel(theirs)} với ${R.chefName(bot.id)}.`);
     return { accepted: true };
   },
 
-  // Live Barter Offer to Another Human (pops up immediately on their screen during Phase 2!)
-  offer(s, chef, { to, give, want }) {
+  // Live Barter Offer to Another Human (rate-limited & blocked during live auction!)
+  offer(s, chef, { to, give, want }, nowMs) {
     needPhase(s, 2);
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     const rival = otherChef(s, chef, to);
     if (!s.humans.includes(rival.id)) fail('Bếp máy trả lời ngay: hãy dùng đổi đồ thường.');
+    s.offerCooldowns = s.offerCooldowns || {};
+    const lastOfferAt = s.offerCooldowns[chef.id];
+    if (typeof lastOfferAt === 'number' && nowMs - lastOfferAt < OFFER_COOLDOWN_MS) {
+      fail('Bạn gửi đề nghị trao đổi quá nhanh, chờ 2 giây nhé!');
+    }
     const mine = tradePart(chef, give, false);
     const theirs = tradePart(rival, want, !!mine.garbage);
+    if (mine.money && theirs.money) fail('Không thể đổi tiền lấy tiền.');
+    s.offerCooldowns[chef.id] = nowMs;
     s.offers = s.offers.filter(o => !(o.from === chef.id && o.to === rival.id));
     s.offers.push({
       id: R.newId(s, 'offer'),
@@ -809,21 +927,24 @@ const OPS = {
     R.say(s, `📨 ${R.chefName(chef.id)} gửi kèo trực tiếp cho ${R.chefName(rival.id)}: ${partLabel(mine)} ⇄ ${partLabel(theirs)}!`);
   },
 
-  // Live Answer to Human Barter Offer (executes immediately during Phase 2!)
+  // Live Answer to Human Barter Offer (executes immediately; prunes stale unfulfillable offers cleanly!)
   answer(s, chef, { offerId, accept }) {
     needPhase(s, 2);
+    if (s.auction) fail('Đang có phiên Đấu Giá Tranh Mua trực tiếp — hãy giải quyết xong trước!');
     const offer = s.offers.find(o => o.id === offerId && o.to === chef.id);
     if (!offer) fail('Lời đề nghị này đã hết hạn hoặc bị hủy.');
     const from = s.chefs[offer.from];
+    // Always remove the offer once answered (prevents stale unfulfillable offers staying pinned!)
+    s.offers = s.offers.filter(o => o !== offer);
     if (accept === true) {
+      if (!from || !s.humans.includes(from.id)) fail('Người gửi đã rời bàn, lời đề nghị đã hủy.');
       const give = tradePart(from, offer.give, false);
       const want = tradePart(chef, offer.want, !!give.garbage);
-      swap(from, chef, give, want);
+      swap(s, from, chef, give, want);
       R.say(s, `🤝 CHỐT KÈO! ${R.chefName(chef.id)} đồng ý đổi với ${R.chefName(from.id)}: ${offer.label}!`);
     } else {
       R.say(s, `🙅 ${R.chefName(chef.id)} từ chối kèo của ${R.chefName(from.id)}.`);
     }
-    s.offers = s.offers.filter(o => o !== offer);
   },
 
   // Phase 2: Ring Bell Early (ready for Phase 3; once ALL humans ring bell -> Phase 3 immediately!)
@@ -839,12 +960,12 @@ const OPS = {
     }
   },
 
-  // Phase 3: Cook Simultaneously!
-  cook(s, chef, { recipeId, useAddon = false }) {
+  // Phase 3: Cook Simultaneously! Always defer win check to endDay() so every human (including Double Cooktop 2nd dish) and bot resolves fairly by (likes, money) tiebreak!
+  cook(s, chef, { recipeId, useAddon = false, preferTofu = false }) {
     needPhase(s, 3);
     const recipe = chef.activeRecipes.find(r => r.id === recipeId);
     if (!recipe) fail('Không có món này.');
-    return { likes: R.cook(s, chef, recipe, { useAddon }) };
+    return { likes: R.cook(s, chef, recipe, { useAddon, preferTofu, deferWin: true }) };
   },
 
   // Phase 3: Ready for Next Day (once ALL humans click -> refill Counter, pay income, Day + 1!)
@@ -881,68 +1002,106 @@ const OPS = {
 
 /** Real-Time Simultaneous Action: ANY seated human may act during the current phase! */
 function act(s, chefId, op, data, nowMs = Date.now()) {
+  const now = safeNow(nowMs);
   if (s.over && op !== 'emote') fail('Ván đã kết thúc.');
   if (!s.chefs[chefId]) fail('Bếp không tồn tại trong bàn này.');
+  if (op !== 'tick' && !s.humans.includes(chefId)) fail('Vị trí này hiện do bếp máy điều khiển.');
   if (!Object.hasOwn(OPS, op)) fail('Thao tác không hợp lệ.');
   if (op !== 'emote') {
-    syncClock(s, nowMs);
+    syncClock(s, now);
     if (s.over) return {};
   }
-  const result = OPS[op](s, s.chefs[chefId], data && typeof data === 'object' ? data : {}, nowMs) || {};
+  const result = OPS[op](s, s.chefs[chefId], data && typeof data === 'object' ? data : {}, now) || {};
   R.syncAllPeakMoney(s);
   return result;
 }
 
-/** Autopilot / Timeout helper: advances all pending humans through the current phase cleanly! */
+/** Autopilot / Timeout helper: advances all pending humans through the current phase cleanly in FAIR shuffled order! */
 function autoplay(s, nowMs = Date.now()) {
+  const now = safeNow(nowMs);
   if (s.over) return;
-  syncClock(s, nowMs);
+  syncClock(s, now);
   if (s.over) return;
   if (s.phase === 1) {
     for (const id of s.humans) {
       if (!s.dials[id]) s.dials[id] = chooseMarket(s, s.chefs[id]);
     }
-    enterPhase2(s, nowMs);
+    enterPhase2(s, now);
     return;
   }
   if (s.phase === 2) {
-    if (s.auction) finalizeAuction(s, nowMs);
-    for (const id of s.humans) {
+    if (s.auction) finalizeAuction(s, now);
+    for (const id of R.shuffle(s, s.humans)) {
       if (!s.readyDone.includes(id)) botShopAndCard(s, s.chefs[id]);
     }
-    enterPhase3(s, nowMs);
+    enterPhase3(s, now);
     return;
   }
   if (s.phase === 3) {
-    for (const id of s.humans) {
-      if (s.over) return;
-      if (!s.readyNextDay.includes(id)) botCookAll(s, s.chefs[id]);
+    for (const id of R.shuffle(s, s.humans)) {
+      if (!s.readyNextDay.includes(id)) botCookAll(s, s.chefs[id], { deferWin: true });
     }
-    if (!s.over) endDay(s, nowMs);
+    if (!s.over) endDay(s, now);
   }
 }
 
 function leave(s, chefId, nowMs = Date.now()) {
+  const now = safeNow(nowMs);
   s.humans = s.humans.filter(id => id !== chefId);
+  // Prune any pending offers involving the departing chef!
+  s.offers = (s.offers || []).filter(o => o.from !== chefId && o.to !== chefId);
   R.say(s, `🚪 ${R.chefName(chefId)} rời bàn, bếp máy tiếp quản.`);
   if (s.over) return;
   if (s.auction && s.auction.bidders.includes(chefId) && !s.auction.folded.includes(chefId)) {
-    s.auction.folded.push(chefId);
-    const rem = s.auction.bidders.filter(id => !s.auction.folded.includes(id));
-    if (s.auction.leader === chefId && rem.length) s.auction.leader = rem[0];
-    if (rem.length <= 1) finalizeAuction(s, nowMs);
+    const auc = s.auction;
+    auc.folded.push(chefId);
+    if (auc.leader === chefId) {
+      // Roll back to previous active bidder who actually placed a bid (never force-charge an unwilling bystander!)
+      const hist = (auc.bidHistory || []).slice().reverse();
+      const prev = hist.find(h => h.chefId !== chefId && !auc.folded.includes(h.chefId));
+      if (prev) {
+        auc.leader = prev.chefId;
+        auc.currentBid = prev.bid;
+      } else {
+        // No other bidder actually placed a bid -> cancel auction cleanly!
+        s.auction = null;
+        s.timerPaused = false;
+        s.pauseReason = null;
+        s.phase2LastTickAt = now;
+        R.say(s, `🔨 Phiên đấu giá ${auc.card.emoji} ${auc.card.name} hủy do người mở giá đã rời bàn.`);
+      }
+    }
+    if (s.auction) {
+      maybeRunBotAuctionBids(s, now);
+      if (s.auction) {
+        const rem = s.auction.bidders.filter(id => !s.auction.folded.includes(id));
+        if (rem.length <= 1) finalizeAuction(s, now);
+      }
+    }
   }
-  if (s.phase === 1 && s.humans.length > 0 && s.humans.every(id => !!s.dials[id])) enterPhase2(s, nowMs);
-  else if (s.phase === 2 && s.humans.length > 0 && s.humans.every(id => s.readyDone.includes(id))) enterPhase3(s, nowMs);
-  else if (s.phase === 3 && s.humans.length > 0 && s.humans.every(id => s.readyNextDay.includes(id))) endDay(s, nowMs);
+  if (s.humans.length === 0) {
+    // Cleanly terminate orphaned 0-human table by declaring current leader
+    const best = Object.values(s.chefs).sort((a, b) => (b.likes - a.likes) || (b.money - a.money))[0];
+    s.over = true;
+    s.winner = best?.id || null;
+    R.recordDaySnapshot(s);
+    R.say(s, `🏁 Tất cả người chơi đã rời bàn — ván kết thúc!`);
+    return;
+  }
+  if (s.phase === 1 && s.humans.every(id => !!s.dials[id])) enterPhase2(s, now);
+  else if (s.phase === 2 && s.humans.every(id => s.readyDone.includes(id))) enterPhase3(s, now);
+  else if (s.phase === 3 && s.humans.every(id => s.readyNextDay.includes(id))) endDay(s, now);
 }
 
 /** Pure view for a seated member: hides RNG seed, rival action cards, face-down shelf cards, AND other players' secret Phase 1 dials! */
 function view(s, chefId, nowMs = Date.now()) {
+  const now = safeNow(nowMs);
   const out = JSON.parse(JSON.stringify(s));
   delete out.rng;
   delete out.refused;
   delete out.emoteCooldowns;
+  delete out.offerCooldowns;
+  delete out.moveCooldowns;
 
   // Hide secret Phase 1 dials of other players; only expose myDial + dialReady list!
   out.myDial = s.dials[chefId] || null;
@@ -950,16 +1109,16 @@ function view(s, chefId, nowMs = Date.now()) {
   delete out.dials;
 
   // Compute live accurate remaining ms for Phase 2 & live auction gavel without mutating state
-  out.serverNow = nowMs;
+  out.serverNow = now;
   if (out.phase === 2) {
     if (out.auction) {
-      out.auction.remainingMs = Math.max(0, out.auction.expiresAt - nowMs);
-    } else if (out.timerPaused && out.pauseReason === 'action' && nowMs >= (out.pauseUntilMs || 0)) {
+      out.auction.remainingMs = Math.max(0, out.auction.expiresAt - now);
+    } else if (out.timerPaused && out.pauseReason === 'action' && now >= (out.pauseUntilMs || 0)) {
       out.timerPaused = false;
       out.pauseReason = null;
-      out.phase2RemainingMs = Math.max(0, out.phase2RemainingMs - Math.max(0, nowMs - out.pauseUntilMs));
+      out.phase2RemainingMs = Math.max(0, out.phase2RemainingMs - Math.max(0, now - out.pauseUntilMs));
     } else if (!out.timerPaused) {
-      out.phase2RemainingMs = Math.max(0, out.phase2RemainingMs - Math.max(0, nowMs - (out.phase2LastTickAt || nowMs)));
+      out.phase2RemainingMs = Math.max(0, out.phase2RemainingMs - Math.max(0, now - (out.phase2LastTickAt || now)));
     }
   }
 

@@ -16,7 +16,7 @@ const MARKETS = {
     emoji: '🍉',
     cards: [
       { name: 'Xoài Cát Hòa Lộc', cost: 100, emoji: '🥭', type: 'fruit', copies: 5 },
-      { name: 'Dưa Hấu Long An', cost: 100, emoji: '🍉', type: 'fruit', copies: 4 },
+      { name: 'Dưa Hấu Long An', cost: 100, emoji: '🍉', type: 'fruit', copies: 4, special: 'Trái cây giải nhiệt: thay thế mọi nguyên liệu Hoa Quả hoặc Rau Củ khi nấu!' },
       { name: 'Chanh Ớt Tươi', cost: 100, emoji: '🍋', type: 'fruit', copies: 5 },
     ],
   },
@@ -182,11 +182,11 @@ const DAILY_EVENTS = [
 // Authentic Rival Restaurants Upgrades (Max 4 clipped onto Mat, no duplicates)
 const UPGRADES = [
   { id: 'upg_double_cooktop', name: 'Bếp Đôi Công Nghiệp', cost: 300, icon: '🔥', clipColor: '#ef4444',
-    desc: 'Cho phép nấu CẢ 2 MÓN (Cơ Bản + Đặc Sản) cùng lúc trong 1 ngày (mặc định chỉ nấu 1 món/ngày)!' },
+    desc: 'Cho phép nấu tối đa 2 MÓN cùng lúc trong 1 ngày (mặc định chỉ nấu 1 món/ngày)!' },
   { id: 'upg_marketing', name: 'Quảng Cáo Truyền Thông', cost: 300, icon: '📣', clipColor: '#f59e0b',
     desc: 'Tăng vĩnh viễn +$100 thu nhập nền mỗi sáng ($300 → $400).' },
   { id: 'upg_celebrity', name: 'KOL & Truyền Hình Ẩm Thực', cost: 400, icon: '🌟', clipColor: '#a855f7',
-    desc: 'Tăng +$150 thu nhập nền mỗi sáng; khi bếp sạch rác (0 rác), mỗi món nấu +1⭐!' },
+    desc: 'Tăng +$50 thu nhập nền mỗi sáng; khi bếp sạch rác (0 rác), mỗi món nấu +1⭐!' },
   { id: 'upg_freezer', name: 'Tủ Đông Công Nghiệp', cost: 200, icon: '🧊', clipColor: '#0ea5e9',
     desc: 'Mở rộng sức chứa kho từ 5 lên 8 nguyên liệu.' },
   { id: 'upg_vip', name: 'Thẻ VIP Chợ Sỉ', cost: 300, icon: '🏷️', clipColor: '#10b981',
@@ -200,7 +200,7 @@ const UPGRADES = [
 // Authentic Rival Restaurants Action Cards (Kept secret, strictly max 1 played per day)
 const ACTION_CARDS = [
   { type: 'steal_money', name: 'Cướp Khách Giờ Vàng', emoji: '🦹', badge: 'CƯỚP TIỀN',
-    desc: 'Kéo khách và lấy $100 từ 1 quán đối thủ (Bảo Vệ chặn 50%)!' },
+    desc: 'Kéo khách và lấy $150 từ 1 quán đối thủ (Bảo Vệ chặn 50%)!' },
   { type: 'steal_item', name: 'Mượn Tạm Nguyên Liệu', emoji: '🥢', badge: 'TRỘM ĐỒ',
     desc: 'Bốc trộm 1 nguyên liệu ngẫu nhiên từ kho đối thủ (Bảo Vệ chặn 50%)!' },
   { type: 'close_market', name: 'Phong Tỏa VSATTP', emoji: '🛑', badge: 'PHONG TỎA',
@@ -212,7 +212,7 @@ const ACTION_CARDS = [
   { type: 'five_star_review', name: 'Đánh Giá 5 Sao', emoji: '⭐', badge: 'CỘNG SAO',
     desc: 'Món ăn tiếp theo bạn nấu trong hôm nay được thưởng nóng +2⭐ Danh Tiếng!' },
   { type: 'lucky_money', name: 'Lì Xì Bếp Trưởng', emoji: '🧧', badge: 'TIỀN THƯỞNG',
-    desc: 'Thực khách sành ăn thưởng nóng ngay +$200 tiền mặt!' },
+    desc: 'Thực khách sành ăn thưởng nóng ngay +$300 tiền mặt!' },
   { type: 'wild_substitute', name: 'Ảo Thuật Ẩm Thực', emoji: '✨', badge: 'NGUYÊN LIỆU WILD',
     desc: 'Thêm 1 Gia Vị Ảo Thuật (thay mọi nguyên liệu bắt buộc; kho đầy đổi +$200)!' },
 ];
@@ -229,8 +229,8 @@ const RESTAURANTS = {
     colorHex: '#ec4899',
     milestones: {
       3: { label: '+$150 vốn quay vòng', effect: 'cash', amount: 150 },
-      7: { label: 'Nhận ngay 1 Gia Vị Ảo Thuật ✨', effect: 'wild', amount: 1 },
-      12: { label: 'Dọn sạch Rác & Bốc 1 Thẻ Hành Động', effect: 'card_and_clean', amount: 3 },
+      7: { label: 'Bốc 1 Thẻ Hành Động & +$100', effect: 'card_and_cash', amount: 100 },
+      12: { label: 'Dọn sạch toàn bộ Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
     },
   },
   rest_bunbo_hue: {
@@ -256,9 +256,9 @@ const RESTAURANTS = {
     cuisineLabel: 'Cơm Tấm & Đồ Nướng',
     colorHex: '#0d9488',
     milestones: {
-      3: { label: 'Nhận ngay 1 Gia Vị Ảo Thuật ✨', effect: 'wild', amount: 1 },
+      3: { label: 'Bốc 1 Thẻ Hành Động & +$100', effect: 'card_and_cash', amount: 100 },
       7: { label: 'Mở rộng kho +1 ô & +$100', effect: 'pantry_and_cash', amount: 100 },
-      12: { label: 'Dọn sạch Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
+      12: { label: 'Dọn sạch toàn bộ Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
     },
   },
   rest_banhxeo: {
@@ -270,9 +270,9 @@ const RESTAURANTS = {
     cuisineLabel: 'Đặc Sản Miền Tây',
     colorHex: '#eab308',
     milestones: {
-      3: { label: 'Nhận ngay 1 Gia Vị Ảo Thuật ✨', effect: 'wild', amount: 1 },
+      3: { label: 'Mở rộng kho +1 ô & +$100', effect: 'pantry_and_cash', amount: 100 },
       7: { label: 'Giảm $50 mọi lần mua chợ', effect: 'discount', amount: 50 },
-      12: { label: '+$200 tiền mặt & Dọn sạch 2 Rác', effect: 'cash_and_clean2', amount: 200 },
+      12: { label: 'Dọn sạch toàn bộ Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
     },
   },
   rest_phohoi: {
@@ -313,8 +313,8 @@ const RESTAURANTS = {
     colorHex: '#f97316',
     milestones: {
       3: { label: 'Giảm $50 ở Vựa Hải Sản', effect: 'seafood_discount', amount: 50 },
-      7: { label: 'Nhận ngay 1 Gia Vị Ảo Thuật ✨', effect: 'wild', amount: 1 },
-      12: { label: 'Dọn sạch Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
+      7: { label: 'Bốc 1 Thẻ Hành Động & +$100', effect: 'card_and_cash', amount: 100 },
+      12: { label: 'Dọn sạch toàn bộ Rác & +1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
     },
   },
   rest_taynguyen: {
@@ -327,7 +327,7 @@ const RESTAURANTS = {
     colorHex: '#65a30d',
     milestones: {
       3: { label: 'Mở rộng kho +1 ô & +$100', effect: 'pantry_and_cash', amount: 100 },
-      7: { label: '+$100 thu nhập mỗi ngày', effect: 'income', amount: 100 },
+      7: { label: 'Dọn 1 Rác & +$150 tiền mặt', effect: 'cash_and_clean', amount: 150 },
       12: { label: 'Dọn sạch Rác & 1 Gia Vị Ảo Thuật ✨', effect: 'clean_and_wild', amount: 1 },
     },
   },
@@ -343,15 +343,15 @@ const recipe = (id, name, likes, requires, cuisine, garbage) => ({
 const BASIC_RECIPES = [
   recipe('rec_banhmi', 'Bánh Mì Kẹp Thịt Chả', 2, ['Bánh Mì Sài Gòn', 'Rau Thơm & Dưa Leo'], 'banh_mi', 1),
   recipe('rec_goicuon', 'Gỏi Cuốn Tôm Thịt', 2, ['Bánh Phở Tươi', 'Tôm Sú Tươi'], 'mien_tay', 1),
-  recipe('rec_comtam_trung', 'Cơm Tấm Trứng Ốp La', 2, ['Gạo Tấm Thơm', 'Trứng Gà Ta'], 'com_nuong', 1),
+  recipe('rec_comtam_trung', 'Cơm Tấm Trứng Ốp La', 3, ['Gạo Tấm Thơm', 'Trứng Gà Ta'], 'com_nuong', 1),
   recipe('rec_comtam_bicha', 'Cơm Tấm Ba Rọi Nướng', 3, ['Gạo Tấm Thơm', 'Thịt Ba Rọi'], 'com_nuong', 1),
   recipe('rec_buncha_cua', 'Bún Chả Cua Huế', 2, ['Bánh Phở Tươi', 'Rau Thơm & Dưa Leo'], 'cung_dinh', 1),
-  recipe('rec_nemran', 'Nem Rán Hà Nội', 2, ['Bánh Phở Tươi', 'Thịt Ba Rọi'], 'pho_bun', 1),
+  recipe('rec_nemran', 'Nem Rán Hà Nội', 3, ['Giá Đỗ & Hẹ', 'Thịt Ba Rọi'], 'pho_bun', 1),
   recipe('rec_banhkhot', 'Bánh Khọt Vũng Tàu', 3, ['Gạo Tấm Thơm', 'Tôm Sú Tươi'], 'hai_san', 1),
-  recipe('rec_banhmi_thitnuong', 'Bánh Mì Thịt Ba Rọi', 2, ['Bánh Mì Sài Gòn', 'Thịt Ba Rọi'], 'banh_mi', 1),
+  recipe('rec_banhmi_thitnuong', 'Bánh Mì Thịt Ba Rọi', 3, ['Bánh Mì Sài Gòn', 'Thịt Ba Rọi'], 'banh_mi', 1),
   recipe('rec_goi_tom_xoai', 'Gỏi Tôm Xoài Cát Chua Cay', 3, ['Tôm Sú Tươi', 'Xoài Cát Hòa Lộc'], 'mien_tay', 1),
   recipe('rec_cua_rangmuoi', 'Cua Biển Rang Muối Ớt', 3, ['Cua Biển Cà Mau', 'Chanh Ớt Tươi'], 'hai_san', 1),
-  recipe('rec_trung_opla_banhmi', 'Bánh Mì Trứng Ốp La', 2, ['Bánh Mì Sài Gòn', 'Trứng Gà Ta'], 'pho_hoi', 1),
+  recipe('rec_trung_opla_banhmi', 'Bánh Mì Trứng Ốp La', 3, ['Bánh Mì Sài Gòn', 'Trứng Gà Ta'], 'pho_hoi', 1),
   recipe('rec_pho_tron', 'Phở Trộn Rau Thơm Hà Nội', 2, ['Bánh Phở Tươi', 'Giá Đỗ & Hẹ'], 'pho_bun', 1),
   recipe('rec_suon_cham_ot', 'Sườn Nướng Chanh Ớt Cao Nguyên', 3, ['Sườn Heo Cốt Lết', 'Chanh Ớt Tươi'], 'tay_nguyen', 1),
   recipe('rec_suon_hanh_ngo', 'Sườn Nướng Hành Ngò Tây Nguyên', 3, ['Sườn Heo Cốt Lết', 'Hành Ngò Tươi'], 'tay_nguyen', 1),
@@ -362,12 +362,12 @@ const GOURMET_RECIPES = [
   recipe('rec_bunbo', 'Bún Bò Giò Heo Cung Đình', 5, ['Bánh Phở Tươi', 'Bắp Bò Tươi', 'Mắm Ruốc Huế'], 'cung_dinh', 2),
   recipe('rec_comtam_suon', 'Cơm Tấm Sườn Cốt Lết', 5, ['Gạo Tấm Thơm', 'Sườn Heo Cốt Lết', 'Trứng Gà Ta'], 'com_nuong', 2),
   recipe('rec_banhxeo', 'Bánh Xèo Tôm Nhảy Nước Dừa', 5, ['Gạo Tấm Thơm', 'Tôm Sú Tươi', 'Nước Cốt Dừa Bến Tre'], 'mien_tay', 2),
-  recipe('rec_laubo', 'Lẩu Bò Nhúng Dấm Thảo Mộc', 6, ['Bắp Bò Tươi', 'Hồi Quế Thảo Mộc', 'Bánh Phở Tươi'], 'tay_nguyen', 2),
+  recipe('rec_laubo', 'Lẩu Bò Nhúng Dấm Thảo Mộc', 6, ['Bắp Bò Tươi', 'Tôm Sú Tươi', 'Hồi Quế Thảo Mộc'], 'tay_nguyen', 2),
   recipe('rec_bokho', 'Bò Kho Bánh Mì Hồi Quế', 5, ['Bắp Bò Tươi', 'Bánh Mì Sài Gòn', 'Hồi Quế Thảo Mộc'], 'banh_mi', 2),
   recipe('rec_cuahap_nuocdua', 'Cua Biển Hấp Nước Cốt Dừa', 5, ['Cua Biển Cà Mau', 'Nước Cốt Dừa Bến Tre', 'Hành Ngò Tươi'], 'hai_san', 2),
-  recipe('rec_buncha_cuahap', 'Bún Chả Cua Nước Dừa Huế', 6, ['Bánh Phở Tươi', 'Cua Biển Cà Mau', 'Mắm Ruốc Huế'], 'cung_dinh', 2),
-  recipe('rec_suon_nuong_chua_ngot', 'Sườn Nướng Xoài Cát Phố Hội', 5, ['Sườn Heo Cốt Lết', 'Xoài Cát Hòa Lộc', 'Chanh Ớt Tươi'], 'pho_hoi', 2),
-  recipe('rec_caolau_phohoi', 'Cao Lầu Thịt Xá Xíu Phố Hội', 5, ['Bánh Phở Tươi', 'Thịt Ba Rọi', 'Hành Ngò Tươi'], 'pho_hoi', 2),
+  recipe('rec_buncha_cuahap', 'Bún Chả Cua Nước Dừa Huế', 6, ['Cua Biển Cà Mau', 'Thịt Ba Rọi', 'Mắm Ruốc Huế'], 'cung_dinh', 2),
+  recipe('rec_suon_nuong_chua_ngot', 'Sườn Nướng Xoài Cát Phố Hội', 5, ['Sườn Heo Cốt Lết', 'Xoài Cát Hòa Lộc', 'Mắm Ruốc Huế'], 'pho_hoi', 2),
+  recipe('rec_caolau_phohoi', 'Cao Lầu Thịt Xá Xíu Phố Hội', 5, ['Thịt Ba Rọi', 'Giá Đỗ & Hẹ', 'Hồi Quế Thảo Mộc'], 'pho_hoi', 2),
 ];
 
 // 8 Chefs (preserving seat IDs for 2-8 player HPVN compatibility).
@@ -376,7 +376,7 @@ const CHEFS = {
   lola: {
     name: 'Cô Ba Sài Gòn', short: 'Cô Ba', avatar: '👩‍🍳', start: 'fruit', colorHex: '#ec4899',
     defaultRestaurant: 'rest_pho_saigon',
-    cards: ['steal_money', 'close_market'],
+    cards: ['close_market'],
     powerName: 'Thu Phí Bến Bãi (Surcharge)',
     powerDesc: 'Đối thủ mua hàng cùng chợ thường với Cô Ba phải nộp phụ phí +$50 cho Cô Ba (không tác dụng ở Đảo/Phố Gia Vị); nhận +$50 mỗi sáng.',
   },
@@ -392,14 +392,14 @@ const CHEFS = {
     defaultRestaurant: 'rest_banhxeo',
     cards: [],
     powerName: 'Tay Bốc Kệ Úp',
-    powerDesc: 'Mua úp từ Kệ Úp tại 5 chợ thường được giảm $50 (tối thiểu $50); khởi đầu thêm 1 Rau Thơm.',
+    powerDesc: 'Mua úp từ Kệ Úp tại 5 chợ thường được giảm $50 (tối thiểu $50); khởi đầu thêm 1 Dưa Hấu Long An (thay mọi Hoa Quả/Rau Củ).',
   },
   hai: {
     name: 'Chị Hai Hội An', short: 'Chị Hai', avatar: '👩‍🦰', start: 'fruit', colorHex: '#8b5cf6',
     defaultRestaurant: 'rest_phohoi',
     cards: [],
     powerName: 'Chợ Sớm Phố Hội',
-    powerDesc: 'Giảm $50 khi mua nguyên liệu ở Chợ Hoa Quả và Chợ Rau Củ.',
+    powerDesc: 'Giảm $50 khi mua nguyên liệu ở Chợ Hoa Quả, Chợ Rau Củ và Chợ Gạo & Bánh Phở.',
   },
   sau: {
     name: 'Anh Sáu Hà Thành', short: 'Anh Sáu', avatar: '🧔', start: 'carbs', colorHex: '#2563eb',

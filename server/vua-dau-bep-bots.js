@@ -25,21 +25,21 @@ function bestNextUpgrade(s, chef, diff) {
   if (diff === 'master') {
     const leading = rivalsSortedByLead(s, chef).every(r => chef.likes >= r.likes);
     const nearFull = chef.inventory.length >= R.capacity(chef) - 1;
-    order = ['upg_double_cooktop', 'upg_marketing', 'upg_vip', 'upg_celebrity', 'upg_delivery', 'upg_freezer', 'upg_bouncer'];
+    order = ['upg_double_cooktop', 'upg_celebrity', 'upg_delivery', 'upg_marketing', 'upg_vip', 'upg_freezer', 'upg_bouncer'];
     if (nearFull) {
-      order = ['upg_double_cooktop', 'upg_freezer', 'upg_marketing', 'upg_vip', 'upg_celebrity', 'upg_delivery', 'upg_bouncer'];
+      order = ['upg_double_cooktop', 'upg_freezer', 'upg_celebrity', 'upg_delivery', 'upg_marketing', 'upg_vip', 'upg_bouncer'];
     }
     if (leading && chef.likes >= 10) {
-      order = ['upg_double_cooktop', 'upg_bouncer', 'upg_marketing', 'upg_vip', 'upg_celebrity', 'upg_delivery', 'upg_freezer'];
+      order = ['upg_double_cooktop', 'upg_bouncer', 'upg_celebrity', 'upg_delivery', 'upg_marketing', 'upg_vip', 'upg_freezer'];
     }
-    if (s.day >= 14) {
+    if (s.day >= 10) {
       // Late game: prioritize instant star/cook acceleration over slow income ROI
-      order = ['upg_double_cooktop', 'upg_celebrity', 'upg_delivery', 'upg_vip', 'upg_bouncer', 'upg_freezer', 'upg_marketing'];
+      order = ['upg_double_cooktop', 'upg_celebrity', 'upg_delivery', 'upg_bouncer', 'upg_freezer', 'upg_vip', 'upg_marketing'];
     }
   } else if (diff === 'easy') {
     order = ['upg_freezer', 'upg_marketing', 'upg_bouncer', 'upg_vip', 'upg_double_cooktop', 'upg_delivery', 'upg_celebrity'];
   } else {
-    order = ['upg_double_cooktop', 'upg_marketing', 'upg_vip', 'upg_freezer', 'upg_celebrity', 'upg_bouncer', 'upg_delivery'];
+    order = ['upg_double_cooktop', 'upg_celebrity', 'upg_marketing', 'upg_delivery', 'upg_freezer', 'upg_vip', 'upg_bouncer'];
   }
   const buffer = diff === 'master' ? (s.day <= 5 ? 50 : 100) : (diff === 'easy' ? 250 : 150);
   const unowned = order
@@ -78,10 +78,18 @@ function scoreCardForChef(s, chef, card, shopKey, diff) {
     }
   }
 
-  // Mystery Mart specials
+  // Mystery Mart specials + Fresh Produce Wildcard (Dưa Hấu Long An)
   if (card.type === 'wild') {
     const almostReady = chef.activeRecipes.some(r => R.missingFor(chef, r).missing.length === 1);
     score = Math.max(score, diff === 'master' ? (almostReady ? 7.5 : 5.5) : 3.5);
+  } else if (card.name === 'Dưa Hấu Long An') {
+    const needsProduce = R.needs(chef).some(n => {
+      const t = R.ingredient(n)?.type;
+      return t === 'fruit' || t === 'veg';
+    });
+    if (needsProduce) {
+      score = Math.max(score, diff === 'master' ? 4.5 : 3);
+    }
   } else if (card.type === 'tofu') {
     const needsMeat = R.needs(chef).some(n => R.ingredient(n)?.type === 'meat');
     if (needsMeat || (chef.garbage || 0) >= 1) {
@@ -235,9 +243,13 @@ function chooseMarket(s, chef) {
     // Chef-specific market tactics (Normal & Master)
     if (diff !== 'easy' && R.isRegularMarket(key)) {
       if (chef.id === 'lola') {
-        // Cô Ba targets contested regular markets to farm +$50 surcharge!
+        // Cô Ba targets contested regular markets for +$50 surcharge without abandoning her own dishes when rich!
         const demand = rivalDemandAtMarket(s, chef, key);
-        if (demand > 0) total += demand * (diff === 'master' ? 2.5 : 1.2);
+        if (demand > 0) {
+          const cappedDemand = Math.min(demand, 2);
+          const weight = diff === 'master' ? (chef.money < 450 ? 1.4 : 0.75) : 0.9;
+          total += cappedDemand * weight;
+        }
       } else if (chef.id === 'angus' && diff === 'master') {
         // Mệ Thảo likes contesting the leader's regular market to Wok Away them!
         const leader = rivalsSortedByLead(s, chef)[0];
@@ -251,7 +263,7 @@ function chooseMarket(s, chef) {
         total += diff === 'master' ? 1.2 : 0.6;
       } else if (chef.id === 'tam' && key === 'dairy' && total > 0) {
         total += diff === 'master' ? 1.2 : 0.6;
-      } else if (chef.id === 'hai' && (key === 'fruit' || key === 'vegetable') && total > 0) {
+      } else if (chef.id === 'hai' && (key === 'fruit' || key === 'vegetable' || key === 'carbs') && total > 0) {
         total += diff === 'master' ? 1.0 : 0.5;
       }
     }
@@ -334,9 +346,9 @@ function playOneCard(s, chef) {
   });
 
   if ((card = find('lucky_money'))) {
-    chef.money += 200;
+    chef.money += 300;
     R.trackPeakMoney(chef);
-    text = 'nhận Lì Xì Bếp Trưởng +$200';
+    text = 'nhận Lì Xì Bếp Trưởng +$300';
   } else if ((card = find('five_star_review')) && canCookAny) {
     chef.reviewBonusToday = (chef.reviewBonusToday || 0) + 2;
     text = 'dùng Đánh Giá 5 Sao (+2⭐ cho món nấu hôm nay)';
@@ -394,7 +406,7 @@ function playOneCard(s, chef) {
       if (R.hasUpgrade(moneyTarget, 'upg_bouncer') && R.rand(s) < 0.5) {
         text = `định cướp tiền của ${R.chefName(moneyTarget.id)} nhưng bị Bảo Vệ chặn`;
       } else {
-        const amt = Math.min(100, moneyTarget.money);
+        const amt = Math.min(150, moneyTarget.money);
         moneyTarget.money -= amt;
         chef.money += amt;
         R.trackPeakMoney(chef);
@@ -511,7 +523,12 @@ function shop(s, chef) {
     if (diff === 'easy' && boughtHere >= 1) break; // Casual shopping: max 1 counter buy per visit
     if (!slot || !slot.card || slot.claimedBy) continue;
     const card = slot.card;
+    const isProduceWildUseful = card.name === 'Dưa Hấu Long An' && R.needs(chef).some(n => {
+      const t = R.ingredient(n)?.type;
+      return t === 'fruit' || t === 'veg';
+    });
     const isSpecialGood = ['wild', 'tofu', 'chocolate'].includes(card.type)
+      || isProduceWildUseful
       || (card.type === 'wine' && chef.activeRecipes.some(r => r.isGourmet))
       || (card.type === 'secret_sauce' && chef.activeRecipes.some(r => !r.isGourmet));
     const wants = R.needs(chef).includes(card.name) || (diff !== 'easy' && isSpecialGood);
@@ -534,9 +551,8 @@ function shop(s, chef) {
     R.say(s, `🛒 ${R.chefName(chef.id)} mua ${card.emoji} ${card.name} ($${cost}).`);
   }
 
-  // Shelf Deck draw (Dì Năm leverages her -$50 Shelf Deck discount at regular markets!)
-  const lucreziaBonusDraw = chef.id === 'lucrezia' && R.isRegularMarket(key) && diff === 'master';
-  if ((boughtHere === 0 || lucreziaBonusDraw) && mState.shelf.length > 0 && chef.inventory.length < R.capacity(chef)) {
+  // Shelf Deck draw (only when counter yielded nothing so Dì Năm doesn't clog her 5-slot pantry!)
+  if (boughtHere === 0 && mState.shelf.length > 0 && chef.inventory.length < R.capacity(chef)) {
     const shelfCost = R.cardCost(chef, { cost: D.MARKETS[key].cost }, key, { fromShelf: true, state: s });
     const hasNeededInMarket = R.needs(chef).some(n => D.MARKETS[key].cards.some(c => c.name === n));
     const wantsShelf = hasNeededInMarket && chef.money >= shelfCost && (diff !== 'easy' || R.rand(s) < 0.5);
@@ -593,25 +609,39 @@ function botShopAndCard(s, chef) {
   playOneCard(s, chef);
   trashIfFull(s, chef);
   shop(s, chef);
+  // Post-shop card opportunity: e.g. play five_star_review once final recipe ingredient was just bought!
+  if (chef.cardDay !== s.day && chef.actionCards.some(c => c.type === 'five_star_review')) {
+    playOneCard(s, chef);
+  }
   R.syncAllPeakMoney(s);
 }
 
-function botCookAll(s, chef) {
+function botCookAll(s, chef, opts = {}) {
   const diff = getDifficulty(s);
-  const candidates = [...chef.activeRecipes].sort((a, b) => {
-    const pa = R.previewCook(chef, a, { useAddon: !!R.eligibleAddonFor(chef, a), state: s }).netLikes;
-    const pb = R.previewCook(chef, b, { useAddon: !!R.eligibleAddonFor(chef, b), state: s }).netLikes;
-    return (pb - pa) || (b.likes - a.likes);
-  });
   const disposalCost = R.garbageDisposalCost(s);
-  for (const recipe of candidates) {
-    if (s.over) break;
-    if (!R.canCook(chef, recipe)) continue;
-    const previewNoAddon = R.previewCook(chef, recipe, { useAddon: false, state: s });
-    if (previewNoAddon.netLikes === 0 && (chef.garbage || 0) >= 2 && chef.money >= disposalCost) continue;
-    const hasAddon = !!R.eligibleAddonFor(chef, recipe);
-    const useAddon = diff === 'easy' ? (hasAddon && R.rand(s) < 0.5) : hasAddon;
-    R.cook(s, chef, recipe, { useAddon });
+  const maxCooks = R.cookLimit(chef);
+  for (let attempt = 0; attempt < maxCooks; attempt++) {
+    if (s.over || (chef.cookedToday || 0) >= maxCooks) break;
+    const candidates = [...chef.activeRecipes]
+      .filter(r => R.canCook(chef, r))
+      .sort((a, b) => {
+        const pa = R.previewCook(chef, a, { useAddon: !!R.eligibleAddonFor(chef, a), state: s }).netLikes;
+        const pb = R.previewCook(chef, b, { useAddon: !!R.eligibleAddonFor(chef, b), state: s }).netLikes;
+        return (pb - pa) || (b.likes - a.likes);
+      });
+    if (!candidates.length) break;
+    let cookedOne = false;
+    for (const recipe of candidates) {
+      const previewNoAddon = R.previewCook(chef, recipe, { useAddon: false, state: s });
+      if (previewNoAddon.netLikes === 0 && (chef.garbage || 0) >= 2 && chef.money >= disposalCost) continue;
+      const hasAddon = !!R.eligibleAddonFor(chef, recipe);
+      const useAddon = diff === 'easy' ? (hasAddon && R.rand(s) < 0.5) : hasAddon;
+      const preferTofu = diff === 'master' && R.hasUpgrade(chef, 'upg_celebrity') && (chef.garbage || 0) === 0;
+      R.cook(s, chef, recipe, { useAddon, preferTofu, deferWin: opts.deferWin === true });
+      cookedOne = true;
+      break;
+    }
+    if (!cookedOne) break;
   }
 }
 
@@ -655,36 +685,87 @@ function botAuctionResponse(s, bot, auc) {
   return 0;
 }
 
+function estimateItemTradeValue(s, chef, item, wanted, isGivingToBot) {
+  if (!item) return 0;
+  if (item.type === 'wild') return isGivingToBot ? 320 : 380;
+  if (item.type === 'chocolate') return R.chocolateSellValue(s);
+  if (item.type === 'tofu') return isGivingToBot ? 260 : 320;
+  if (item.type === 'wine' || item.type === 'secret_sauce') return isGivingToBot ? 220 : 280;
+  if (item.name === 'Dưa Hấu Long An') {
+    const needsProd = wanted.some(n => {
+      const t = R.ingredient(n)?.type;
+      return t === 'fruit' || t === 'veg';
+    });
+    return needsProd ? (isGivingToBot ? 180 : 220) : 100;
+  }
+  const base = R.ingredient(item.name)?.cost || item.cost || 100;
+  if (wanted.includes(item.name)) return base + 120;
+  return isGivingToBot ? Math.round(base * 0.7) : base;
+}
+
 function acceptsTrade(s, chef, give, want) {
   const diff = getDifficulty(s);
   const wanted = R.needs(chef);
 
+  // Never accept cash-for-cash or net-negative pure cash drains!
+  if ((give.money || 0) > 0 && (want.money || 0) > 0) return false;
+  if ((want.money || 0) > 0 && !give.item && !want.garbage) return false;
+
+  // Reject garbage dumps on high-stakes endgame / Celebrity clean kitchens (Normal & Master)
   if (give.garbage) {
-    const unitReq = diff === 'easy'
-      ? 100
-      : (diff === 'master'
-        ? (((chef.garbage || 0) === 0 && !R.hasUpgrade(chef, 'upg_celebrity')) ? 150 : 200)
-        : ((chef.garbage || 0) === 0 ? 100 : 150));
-    if ((give.money || 0) >= unitReq * give.garbage && !want.item && !want.money) return true;
-    if (give.item && (wanted.includes(give.item.name) || give.item.type === 'wild')
-      && (!want.item || !wanted.includes(want.item.name))) {
-      return true;
+    if (diff === 'master' && (chef.likes >= 14 || (R.hasUpgrade(chef, 'upg_celebrity') && (chef.garbage || 0) === 0))) {
+      return false;
     }
-    return false;
+    const unitReq = diff === 'easy'
+      ? 120
+      : (diff === 'master'
+        ? (((chef.garbage || 0) === 0 && !R.hasUpgrade(chef, 'upg_celebrity')) ? 180 : 220)
+        : ((chef.garbage || 0) === 0 ? 150 : 180));
+    if (want.money) return false;
+    const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true);
+    const wantVal = estimateItemTradeValue(s, chef, want.item, wanted, false) + unitReq * give.garbage;
+    return giveVal >= wantVal;
   }
 
-  if (want.garbage && !want.item && (!want.money || want.money <= (diff === 'master' ? 150 : 100))) return true;
-  if (give.item && (wanted.includes(give.item.name) || give.item.type === 'wild')) {
-    if (diff === 'master' && want.item && wanted.includes(want.item.name) && give.item.type !== 'wild') {
-      // Master only swaps needed-for-needed if give completes a recipe
-      return chef.activeRecipes.some(r => R.missingFor(chef, r).missing.length === 1 && R.missingFor(chef, r).missing.includes(give.item.name));
-    }
-    return true;
+  // Bot offloading its own garbage
+  if (want.garbage) {
+    const maxPay = diff === 'master' ? 150 : 100;
+    if (!want.item && (want.money || 0) <= maxPay * want.garbage) return true;
+    const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true) + 120 * want.garbage;
+    const wantVal = (want.money || 0) + estimateItemTradeValue(s, chef, want.item, wanted, false);
+    return giveVal >= wantVal;
   }
+
+  // Protect needed ingredients & high-value Mystery specials from underpriced swaps
   const wantNeeded = !!want.item && wanted.includes(want.item.name);
-  if ((give.money || 0) >= (diff === 'master' ? 250 : 200) && !wantNeeded) return true;
+  const wantSpecial = !!want.item && ['wild', 'chocolate', 'tofu', 'wine', 'secret_sauce'].includes(want.item.type);
+
+  if (give.item && (wanted.includes(give.item.name) || give.item.type === 'wild')) {
+    if (want.money && want.money > estimateItemTradeValue(s, chef, give.item, wanted, true)) return false;
+    if (wantSpecial && give.item.type !== 'wild') {
+      const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true);
+      const wantVal = (want.money || 0) + estimateItemTradeValue(s, chef, want.item, wanted, false);
+      return giveVal >= wantVal;
+    }
+    if (diff === 'master' && wantNeeded && give.item.type !== 'wild') {
+      const completesOneMissing = chef.activeRecipes.some(r => R.missingFor(chef, r).missing.length === 1 && R.missingFor(chef, r).missing.includes(give.item.name));
+      if (!completesOneMissing) return false;
+      const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true);
+      const wantVal = (want.money || 0) + estimateItemTradeValue(s, chef, want.item, wanted, false);
+      return !(want.money > 0 && giveVal < wantVal) && giveVal >= wantVal - 50;
+    }
+    const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true);
+    const wantVal = (want.money || 0) + estimateItemTradeValue(s, chef, want.item, wanted, false);
+    return giveVal >= wantVal;
+  }
+
   if (wantNeeded) return false;
-  return R.rand(s) > (diff === 'easy' ? 0.25 : (diff === 'master' ? 0.65 : 0.35));
+
+  // Fair economic evaluation for cash-for-item / item-for-item trades
+  const giveVal = (give.money || 0) + estimateItemTradeValue(s, chef, give.item, wanted, true);
+  const wantVal = (want.money || 0) + estimateItemTradeValue(s, chef, want.item, wanted, false);
+  const markup = diff === 'master' ? 1.15 : (diff === 'normal' ? 1.0 : 0.85);
+  return giveVal >= Math.round(wantVal * markup);
 }
 
 module.exports = {
